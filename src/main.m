@@ -9,6 +9,8 @@
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <mach/vm_region.h>
+#include <setjmp.h>
+#include <signal.h>
 
 #pragma mark - il2cpp 签名
 
@@ -55,6 +57,57 @@ static struct {
     fn_class_get_fields cgf; fn_field_get_name fgn; fn_field_get_offset fgo;
     fn_field_get_type fgt; fn_type_get_name tgn;
 } C;
+
+#pragma mark - 崩溃保护
+
+static sigjmp_buf gJmp;
+static volatile int gGuarded = 0;
+static NSString *gPhase = nil;
+
+static void on_crash_signal(int sig) {
+    if (gGuarded) {
+        gGuarded = 0;
+        siglongjmp(gJmp, sig ? sig : 1);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void install_crash_guard(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        signal(SIGSEGV, on_crash_signal);
+        signal(SIGBUS,  on_crash_signal);
+        signal(SIGILL,  on_crash_signal);
+        signal(SIGFPE,  on_crash_signal);
+        signal(SIGABRT, on_crash_signal);
+    });
+}
+
+// 返回 YES = 正常跑完；NO = 捕获到崩溃
+static BOOL guarded(NSString *phase, void (^blk)(void)) {
+    install_crash_guard();
+    sigjmp_buf outer;
+    memcpy(&outer, &gJmp, sizeof(sigjmp_buf));
+    int outerGuarded = gGuarded;
+    NSString *outerPhase = gPhase;
+
+    gPhase = phase;
+    int r = sigsetjmp(gJmp, 1);
+    if (r == 0) {
+        gGuarded = 1;
+        blk();
+        gGuarded = outerGuarded;
+        gPhase = outerPhase;
+        memcpy(&gJmp, &outer, sizeof(sigjmp_buf));
+        return YES;
+    }
+    L(@"!!! CRASH caught in [%@] signal=%d", phase, r);
+    gGuarded = outerGuarded;
+    gPhase = outerPhase;
+    memcpy(&gJmp, &outer, sizeof(sigjmp_buf));
+    return NO;
+}
 
 #pragma mark - 主线程执行
 
@@ -544,7 +597,7 @@ static void esp_stop(void) {
     });
 }
 
-- (void)run:(NSInteger)tag {
+- (void)runInner:(NSInteger)tag {
     switch (tag) {
         case 0: {   // 初始化 —— 建文件
             [gLog setString:@""];
@@ -559,19 +612,28 @@ static void esp_stop(void) {
             ensure_attach();
             L(@"main_thread_attached=yes");
             L(@"invoke=%p cgmfn=%p alen=%p cgf=%p", C.invoke, C.cgmfn, C.alen, C.cgf);
-            // 相机
-            void *cam = camera_main();
+            // 相机（分步保护）
+            __block void *cam = NULL;
+            guarded(@"camera_main", ^{ cam = camera_main(); });
             L(@"camera_main=%p", cam);
             if (cam) {
-                float fov = 0;
-                if (call_float(C.camClass, "get_fieldOfView", cam, &fov))
-                    L(@"camera.fov=%.2f", fov);
-                else
-                    L(@"camera.fov 读取失败");
-                void *tf = call_noarg(C.camClass, "get_transform", cam);
-                V3 cp = {0,0,0};
-                if (tf && call_v3(C.tfClass, "get_position", tf, &cp))
-                    L(@"camera.pos=%.3f,%.3f,%.3f", cp.x, cp.y, cp.z);
+                guarded(@"get_fieldOfView", ^{
+                    float fov = 0;
+                    if (call_float(C.camClass, "get_fieldOfView", cam, &fov))
+                        L(@"camera.fov=%.2f", fov);
+                    else
+                        L(@"camera.fov 读取失败");
+                });
+                __block void *ctf = NULL;
+                guarded(@"get_transform", ^{ ctf = call_noarg(C.camClass, "get_transform", cam); });
+                L(@"camera.transform=%p", ctf);
+                if (ctf) {
+                    guarded(@"cam_get_position", ^{
+                        V3 cp = {0,0,0};
+                        if (call_v3(C.tfClass, "get_position", ctf, &cp))
+                            L(@"camera.pos=%.3f,%.3f,%.3f", cp.x, cp.y, cp.z);
+                    });
+                }
             }
             [self updateHint];
             break;
@@ -771,6 +833,11 @@ static void esp_stop(void) {
             return;
         }
     }
+}
+
+- (void)run:(NSInteger)tag {
+    NSString *ph = [NSString stringWithFormat:@"btn%ld", (long)tag];
+    guarded(ph, ^{ [self runInner:tag]; });
     flush();
 }
 @end
