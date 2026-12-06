@@ -1,6 +1,6 @@
-// StandChillow F1 — v2 探针
-// 修正：size_t 计数、il2cpp_thread_attach、逐段刷新 UI（崩之前能看到最后一步）
-// 新增：找 Assembly-CSharp → 找 PlayerController → 列方法与字段
+// StandChillow F1 — v4
+// 目标：拿到 PlayerController 实例 → 读队伍/名字/坐标 → 验证字段偏移
+// 手段：UnityEngine.Object.FindObjectsOfType(Type)，纯 il2cpp API，不需要 inline hook
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -8,26 +8,28 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 
+#pragma mark - il2cpp 签名
+
 typedef void    *(*fn_domain_get)(void);
-typedef void    *(*fn_thread_attach)(void *domain);
-typedef void   **(*fn_domain_get_assemblies)(void *domain, size_t *count);
-typedef void    *(*fn_assembly_get_image)(void *assembly);
-typedef const char *(*fn_image_get_name)(void *image);
-typedef void    *(*fn_class_from_name)(void *image, const char *ns, const char *name);
-typedef size_t   (*fn_image_get_class_count)(void *image);
-typedef void    *(*fn_image_get_class)(void *image, size_t index);
-typedef const char *(*fn_class_get_name)(void *klass);
-typedef const char *(*fn_class_get_namespace)(void *klass);
-typedef void    *(*fn_class_get_methods)(void *klass, void **iter);
-typedef size_t   (*fn_class_get_method_count)(void *klass);   // 非标准，仅试探
-typedef void    *(*fn_method_get_name)(void *method);
-typedef uint32_t (*fn_method_get_param_count)(void *method);
-typedef void    *(*fn_class_get_fields)(void *klass, void **iter);
-typedef const char *(*fn_field_get_name)(void *field);
-typedef size_t   (*fn_field_get_offset)(void *field);
-typedef void    *(*fn_field_get_type)(void *field);
-typedef const char *(*fn_type_get_name)(void *type);
-typedef void    *(*fn_class_get_type)(void *klass);
+typedef void    *(*fn_thread_attach)(void *);
+typedef void   **(*fn_domain_get_assemblies)(void *, size_t *);
+typedef void    *(*fn_assembly_get_image)(void *);
+typedef const char *(*fn_image_get_name)(void *);
+typedef void    *(*fn_class_from_name)(void *, const char *, const char *);
+typedef void    *(*fn_class_get_fields)(void *, void **);
+typedef const char *(*fn_field_get_name)(void *);
+typedef size_t   (*fn_field_get_offset)(void *);
+typedef void    *(*fn_field_get_type)(void *);
+typedef const char *(*fn_type_get_name)(void *);
+typedef void    *(*fn_class_get_type)(void *);
+typedef void    *(*fn_type_get_object)(void *);
+typedef void    *(*fn_class_get_method_from_name)(void *, const char *, int);
+typedef void    *(*fn_runtime_invoke)(void *, void *, void **, void **);
+typedef size_t   (*fn_array_length)(void *);
+typedef void    *(*fn_object_get_class)(void *);
+typedef const char *(*fn_class_get_name)(void *);
+typedef void    *(*fn_class_get_methods)(void *, void **);
+typedef const char *(*fn_method_get_name)(void *);
 
 static uintptr_t gUnity = 0;
 static NSMutableString *gLog = nil;
@@ -41,15 +43,10 @@ static void L(NSString *fmt, ...) {
     if (!gLog) gLog = [NSMutableString new];
     [gLog appendFormat:@"%@\n", s];
 }
-
-// 让 UI 立刻刷一次，避免崩溃时什么都看不到
 static void pump(void) {
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        if (gTV) gTV.text = gLog ?: @"";
-    });
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+    dispatch_sync(dispatch_get_main_queue(), ^{ if (gTV) gTV.text = gLog ?: @""; });
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
 }
-
 static uintptr_t unity_base(void) {
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
@@ -59,25 +56,71 @@ static uintptr_t unity_base(void) {
     return 0;
 }
 
-static uintptr_t scan_str(uintptr_t base, const char *needle) {
-    if (!base) return 0;
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)base;
-    if (mh->magic != MH_MAGIC_64) return 0;
-    const uint8_t *p = (const uint8_t *)base + sizeof(struct mach_header_64);
-    size_t nl = strlen(needle);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        const struct load_command *lc = (const struct load_command *)p;
-        if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (seg->filesize > nl && seg->filesize < (1ull << 32)) {
-                const char *hit = memmem((const char *)(base + seg->vmaddr),
-                                         (size_t)seg->filesize, needle, nl);
-                if (hit) return (uintptr_t)hit;
-            }
-        }
-        p += lc->cmdsize;
+#pragma mark - 上下文
+
+typedef struct {
+    void *domain, *clientImage, *coreImage;
+    void *pcClass, *objClass;           // PlayerController / UnityEngine.Object
+    fn_class_from_name cfn;
+    fn_domain_get dg;
+    fn_thread_attach ta;
+    fn_domain_get_assemblies dga;
+    fn_assembly_get_image agi;
+    fn_image_get_name ign;
+    fn_class_get_method_from_name cgmfn;
+    fn_runtime_invoke invoke;
+    fn_type_get_object tgo;
+    fn_class_get_type cgt;
+    fn_array_length alen;
+    fn_object_get_class ogc;
+    fn_class_get_name cgn;
+} Ctx;
+
+static Ctx gCtx;
+
+static int ctx_init(void) {
+    memset(&gCtx, 0, sizeof(gCtx));
+    gCtx.dg      = (fn_domain_get)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    gCtx.ta      = (fn_thread_attach)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+    gCtx.dga     = (fn_domain_get_assemblies)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+    gCtx.agi     = (fn_assembly_get_image)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    gCtx.ign     = (fn_image_get_name)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
+    gCtx.cfn     = (fn_class_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+    gCtx.cgmfn   = (fn_class_get_method_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+    gCtx.invoke  = (fn_runtime_invoke)dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
+    gCtx.tgo     = (fn_type_get_object)dlsym(RTLD_DEFAULT, "il2cpp_type_get_object");
+    gCtx.cgt     = (fn_class_get_type)dlsym(RTLD_DEFAULT, "il2cpp_class_get_type");
+    gCtx.alen    = (fn_array_length)dlsym(RTLD_DEFAULT, "il2cpp_array_length");
+    gCtx.ogc     = (fn_object_get_class)dlsym(RTLD_DEFAULT, "il2cpp_object_get_class");
+    gCtx.cgn     = (fn_class_get_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+
+    if (!gCtx.dg || !gCtx.dga || !gCtx.cfn) return 0;
+    gCtx.domain = gCtx.dg();
+    if (!gCtx.domain) return 0;
+    if (gCtx.ta) gCtx.ta(gCtx.domain);
+
+    size_t n = 0;
+    void **asms = gCtx.dga(gCtx.domain, &n);
+    for (size_t i = 0; i < n; i++) {
+        void *img = gCtx.agi ? gCtx.agi(asms[i]) : NULL;
+        const char *nm = (img && gCtx.ign) ? gCtx.ign(img) : NULL;
+        if (!nm) continue;
+        if (!gCtx.clientImage && strcmp(nm, "Chillow.StandChillow.Client.dll") == 0) gCtx.clientImage = img;
+        if (!gCtx.coreImage && strcmp(nm, "UnityEngine.CoreModule.dll") == 0) gCtx.coreImage = img;
     }
-    return 0;
+    if (!gCtx.clientImage) return 0;
+    gCtx.pcClass = gCtx.cfn(gCtx.clientImage, "Chillow.StandChillow.Player", "PlayerController");
+    if (gCtx.coreImage) gCtx.objClass = gCtx.cfn(gCtx.coreImage, "UnityEngine", "Object");
+    return gCtx.pcClass != NULL;
+}
+
+// Il2CppString → NSString
+static NSString *il2str(void *s) {
+    if (!s) return nil;
+    int32_t len = *(int32_t *)((char *)s + 16);
+    if (len <= 0 || len > 512) return nil;
+    const uint16_t *ch = (const uint16_t *)((char *)s + 20);
+    return [[NSString alloc] initWithCharacters:(const unichar *)ch length:len];
 }
 
 #pragma mark - 面板
@@ -89,32 +132,32 @@ static uintptr_t scan_str(uintptr_t base, const char *needle) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.98];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.98];
     CGRect r = self.view.bounds;
 
-    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(14, 48, 340, 26)];
-    t.text = @"StandChillow F1 · v2";
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(14, 46, 340, 26)];
+    t.text = @"StandChillow F1 · v4";
     t.textColor = UIColor.whiteColor;
     t.font = [UIFont boldSystemFontOfSize:18];
     [self.view addSubview:t];
 
-    gTV = [[UITextView alloc] initWithFrame:CGRectMake(8, 82, r.size.width - 16, r.size.height - 200)];
-    gTV.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
-    gTV.textColor = [UIColor colorWithRed:0.55 green:1 blue:0.7 alpha:1];
+    gTV = [[UITextView alloc] initWithFrame:CGRectMake(6, 78, r.size.width - 12, r.size.height - 190)];
+    gTV.backgroundColor = [UIColor colorWithWhite:0.12 alpha:1];
+    gTV.textColor = [UIColor colorWithRed:0.5 green:1 blue:0.65 alpha:1];
     gTV.font = [UIFont fontWithName:@"Menlo" size:10];
     gTV.editable = NO;
     gTV.text = gLog ?: @"";
     [self.view addSubview:gTV];
 
-    NSArray<NSString *> *names = @[@"扫符号", @"域+attach", @"列程序集", @"找类", @"清空", @"关闭"];
-    CGFloat w = (r.size.width - 24 - 5 * 6) / 6.0;
+    NSArray<NSString *> *names = @[@"初始化", @"找实例", @"读实例", @"清空", @"关闭"];
+    CGFloat w = (r.size.width - 24 - 4 * 8) / 5.0;
     for (NSInteger i = 0; i < names.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(12 + i * (w + 6), r.size.height - 96, w, 42);
+        b.frame = CGRectMake(12 + i * (w + 8), r.size.height - 92, w, 42);
         [b setTitle:names[i] forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:11];
-        b.backgroundColor = [UIColor colorWithWhite:0.24 alpha:1];
+        b.titleLabel.font = [UIFont systemFontOfSize:12];
+        b.backgroundColor = [UIColor colorWithWhite:0.23 alpha:1];
         b.layer.cornerRadius = 7;
         b.tag = i;
         [b addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
@@ -133,127 +176,79 @@ static uintptr_t scan_str(uintptr_t base, const char *needle) {
     switch (tag) {
         case 0: {
             [gLog setString:@""];
-            L(@"unity=%p", (void *)gUnity);
-            const char *syms[] = {"il2cpp_domain_get","il2cpp_domain_get_assemblies",
-                                  "il2cpp_thread_attach","il2cpp_class_from_name",
-                                  "il2cpp_assembly_get_image","il2cpp_image_get_name",
-                                  "il2cpp_image_get_class_count","il2cpp_image_get_class",
-                                  "il2cpp_class_get_name","il2cpp_class_get_namespace",
-                                  "il2cpp_class_get_methods","il2cpp_method_get_name",
-                                  "il2cpp_method_get_param_count","il2cpp_field_get_offset"};
-            for (int i = 0; i < 14; i++) {
-                void *p = dlsym(RTLD_DEFAULT, syms[i]);
-                L(@"%-32s %p", syms[i], p);
-            }
+            BOOL ok = ctx_init();
+            L(@"init = %@", ok ? @"OK" : @"FAIL");
+            L(@"domain=%p client=%p core=%p", gCtx.domain, gCtx.clientImage, gCtx.coreImage);
+            L(@"PlayerController=%p  UnityEngine.Object=%p", gCtx.pcClass, gCtx.objClass);
+            L(@"invoke=%p cgmfn=%p tgo=%p cgt=%p alen=%p",
+              gCtx.invoke, gCtx.cgmfn, gCtx.tgo, gCtx.cgt, gCtx.alen);
             break;
         }
         case 1: {
-            fn_domain_get dg = (fn_domain_get)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-            fn_thread_attach ta = (fn_thread_attach)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-            if (!dg) { L(@"no domain_get"); break; }
-            void *dom = dg();
-            L(@"domain = %p", dom);
+            if (!gCtx.pcClass) { L(@"先点「初始化」"); break; }
+            if (!gCtx.objClass || !gCtx.cgmfn || !gCtx.invoke) { L(@"缺 API"); break; }
+            void *m = gCtx.cgmfn(gCtx.objClass, "FindObjectsOfType", 1);
+            L(@"FindObjectsOfType = %p", m);
+            if (!m) {
+                void *m2 = gCtx.cgmfn(gCtx.objClass, "FindObjectsByType", 1);
+                L(@"FindObjectsByType = %p", m2);
+                m = m2;
+            }
+            if (!m) break;
+            void *typeObj = gCtx.cgt ? gCtx.tgo(gCtx.cgt(gCtx.pcClass)) : NULL;
+            L(@"Type object = %p", typeObj);
+            if (!typeObj) break;
+            void *args[1] = { typeObj };
+            void *exc = NULL;
+            void *arr = gCtx.invoke(m, NULL, args, &exc);
+            L(@"arr = %p  exc = %p", arr, exc);
+            if (!arr) break;
+            size_t n = gCtx.alen ? gCtx.alen(arr) : 0;
+            L(@"count = %zu", n);
             pump();
-            if (!dom) { L(@"domain 为空，放弃"); break; }
-            if (ta) {
-                void *th = ta(dom);
-                L(@"thread_attach = %p", th);
-            } else {
-                L(@"没有 thread_attach");
+            // 数组数据紧跟对象头（Il2CppObject 16B + bounds 8B + max_length 4B + pad）
+            void **vec = (void **)((char *)arr + 32);
+            size_t lim = n > 8 ? 8 : n;
+            for (size_t i = 0; i < lim; i++) {
+                void *o = vec[i];
+                void *k = (o && gCtx.ogc) ? gCtx.ogc(o) : NULL;
+                const char *kn = (k && gCtx.cgn) ? gCtx.cgn(k) : "?";
+                L(@"  [%zu] %p  %s", i, o, kn);
             }
             break;
         }
         case 2: {
-            fn_domain_get dg = (fn_domain_get)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-            fn_thread_attach ta = (fn_thread_attach)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-            fn_domain_get_assemblies dga = (fn_domain_get_assemblies)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
-            fn_assembly_get_image agi = (fn_assembly_get_image)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
-            fn_image_get_name ign = (fn_image_get_name)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
-            if (!dg || !dga) { L(@"API 不足"); break; }
-            void *dom = dg();
-            L(@"domain = %p", dom);
-            if (!dom) break;
-            if (ta) ta(dom);
-            size_t n = 0;
-            void **asms = dga(dom, &n);          // size_t 计数，v1 的崩溃点
-            L(@"assemblies = %zu @ %p", n, asms);
-            if (!asms) break;
-            size_t lim = n > 80 ? 80 : n;
-            BOOL sawCS = NO;
-            for (size_t i = 0; i < lim; i++) {
-                void *img = agi ? agi(asms[i]) : NULL;
-                const char *nm = (img && ign) ? ign(img) : "?";
-                L(@"  [%zu] %s", i, nm ? nm : "(null)");
-                if (nm && strstr(nm, "Assembly-CSharp")) sawCS = YES;
-            }
-            L(@"Assembly-CSharp 命中: %@", sawCS ? @"是" : @"否");
-            break;
-        }
-        case 3: {
-            fn_domain_get dg = (fn_domain_get)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-            fn_thread_attach ta = (fn_thread_attach)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-            fn_domain_get_assemblies dga = (fn_domain_get_assemblies)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
-            fn_assembly_get_image agi = (fn_assembly_get_image)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
-            fn_image_get_name ign = (fn_image_get_name)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
-            fn_class_from_name cfn = (fn_class_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
-            fn_class_get_fields cgf = (fn_class_get_fields)dlsym(RTLD_DEFAULT, "il2cpp_class_get_fields");
-            fn_field_get_name fgn = (fn_field_get_name)dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
-            fn_field_get_offset fgo = (fn_field_get_offset)dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
-            fn_field_get_type fgt = (fn_field_get_type)dlsym(RTLD_DEFAULT, "il2cpp_field_get_type");
-            fn_type_get_name tgn = (fn_type_get_name)dlsym(RTLD_DEFAULT, "il2cpp_type_get_name");
-            fn_class_get_methods cgm = (fn_class_get_methods)dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
-            fn_method_get_name mgn = (fn_method_get_name)dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
-            fn_method_get_param_count mpc = (fn_method_get_param_count)dlsym(RTLD_DEFAULT, "il2cpp_method_get_param_count");
-
-            if (!dg || !dga || !cfn) { L(@"API 不足"); break; }
-            void *dom = dg();
-            if (!dom) { L(@"no domain"); break; }
-            if (ta) ta(dom);
-            size_t n = 0;
-            void **asms = dga(dom, &n);
-            void *target = NULL;
-            for (size_t i = 0; i < n; i++) {
-                void *img = agi ? agi(asms[i]) : NULL;
-                const char *nm = (img && ign) ? ign(img) : NULL;
-                if (nm && strcmp(nm, "Chillow.StandChillow.Client.dll") == 0) { target = img; break; }
-            }
-            L(@"Client.dll image = %p", target);
-            if (!target) { L(@"没找到 Chillow.StandChillow.Client.dll"); break; }
-
-            struct { const char *ns, *cls; } ts[] = {
-                {"Chillow.StandChillow.Player", "PlayerController"},
-                {"Chillow.StandChillow.Inventory", "WeaponController"},
-                {"Chillow.StandChillow.Player.Movement", "MovementController"},
-            };
-            for (int t = 0; t < 3; t++) {
-                void *k = cfn(target, ts[t].ns, ts[t].cls);
-                L(@"\n== %s = %p", ts[t].cls, k);
-                if (!k) continue;
-                if (cgf && fgn && fgo) {
-                    void *it = NULL; void *f; int c = 0;
-                    while ((f = cgf(k, &it)) != NULL && c < 60) {
-                        const char *fn2 = fgn(f);
-                        size_t off = fgo(f);
-                        const char *tn = "?";
-                        if (fgt && tgn) { void *ty = fgt(f); if (ty) tn = tgn(ty); }
-                        L(@"  +0x%-4zx %-24s %s", off, tn ? tn : "?", fn2 ? fn2 : "?");
-                        c++;
-                    }
-                    L(@"  -- %d 字段", c);
-                }
-                if (cgm && mgn) {
-                    void *it = NULL; void *m; int c = 0;
-                    while ((m = cgm(k, &it)) != NULL && c < 20) {
-                        const char *mn = mgn(m);
-                        uint32_t pc = mpc ? mpc(m) : 0;
-                        L(@"  m %s/%u", mn ? mn : "?", pc);
-                        c++;
-                    }
-                }
+            if (!gCtx.pcClass) { L(@"先点「初始化」"); break; }
+            void *m = gCtx.cgmfn(gCtx.objClass, "FindObjectsOfType", 1);
+            if (!m) break;
+            void *typeObj = gCtx.tgo(gCtx.cgt(gCtx.pcClass));
+            void *args[1] = { typeObj };
+            void *exc = NULL;
+            void *arr = gCtx.invoke(m, NULL, args, &exc);
+            if (!arr) { L(@"没有实例"); break; }
+            size_t n = gCtx.alen(arr);
+            L(@"实例数 = %zu", n);
+            void **vec = (void **)((char *)arr + 32);
+            for (size_t i = 0; i < n && i < 6; i++) {
+                char *o = (char *)vec[i];
+                if (!o) continue;
+                L(@"\n--- 实例 %zu @ %p", i, o);
+                uint8_t team = *(uint8_t *)(o + 0x79);
+                uint8_t t2   = *(uint8_t *)(o + 0x159);
+                uint8_t b158 = *(uint8_t *)(o + 0x158);
+                float f178   = *(float *)(o + 0x178);
+                void *namep  = *(void **)(o + 0x160);
+                NSString *nm = il2str(namep);
+                void *tr     = *(void **)(o + 0x70);          // 可能是 Transform（Movement 里）
+                void *mov    = *(void **)(o + 0xd8 + 0);      // 占位
+                L(@"  +0x79 team=%u  +0x158 bool=%u  +0x159 team2=%u", team, b158, t2);
+                L(@"  +0x178 float=%.3f  name=%@", f178, nm ?: @"(null)");
+                L(@"  +0x160 raw=%p  +0x70 raw=%p", namep, tr);
+                (void)mov;
             }
             break;
         }
-        case 4:
+        case 3:
             [gLog setString:@""];
             break;
         default:
@@ -273,7 +268,6 @@ static UIWindow *gWin = nil;
 + (instancetype)shared;
 - (void)open;
 @end
-
 @implementation F1Launcher
 + (instancetype)shared {
     static F1Launcher *o; static dispatch_once_t once;
@@ -281,8 +275,7 @@ static UIWindow *gWin = nil;
     return o;
 }
 - (void)open {
-    if (!gWin.rootViewController) return;
-    if (gWin.rootViewController.presentedViewController) return;
+    if (!gWin.rootViewController || gWin.rootViewController.presentedViewController) return;
     F1Panel *p = [F1Panel new];
     p.modalPresentationStyle = UIModalPresentationFullScreen;
     [gWin.rootViewController presentViewController:p animated:YES completion:nil];
@@ -322,12 +315,11 @@ static void show_fab(void) {
 
 __attribute__((constructor))
 static void f1_init(void) {
-    L(@"v2 loaded pid=%d", getpid());
+    L(@"v4 loaded pid=%d", getpid());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         gUnity = unity_base();
         L(@"UnityFramework = %p", (void *)gUnity);
-        L(@"scan PlayerController = %p", (void *)scan_str(gUnity, "PlayerController"));
         show_fab();
     });
 }
