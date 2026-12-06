@@ -198,10 +198,29 @@ static NSString *il2str(void *s) {
             void *typeObj = gCtx.cgt ? gCtx.tgo(gCtx.cgt(gCtx.pcClass)) : NULL;
             L(@"Type object = %p", typeObj);
             if (!typeObj) break;
-            void *args[1] = { typeObj };
+            void *a0 = typeObj;
+            void *args[1] = { &a0 };          // 必须传地址
             void *exc = NULL;
             void *arr = gCtx.invoke(m, NULL, args, &exc);
             L(@"arr = %p  exc = %p", arr, exc);
+            if (exc && gCtx.ogc && gCtx.cgn) {
+                void *ek = gCtx.ogc(exc);
+                L(@"异常类 = %s", ek ? gCtx.cgn(ek) : "?");
+            }
+            if (!arr) {
+                // 备选：Unity 2022 的 FindObjectsByType(Type, FindObjectsSortMode)
+                void *m2 = gCtx.cgmfn(gCtx.objClass, "FindObjectsByType", 2);
+                L(@"FindObjectsByType(Type,mode) = %p", m2);
+                if (m2) {
+                    uint32_t mode = 0;
+                    void *b0 = typeObj, *b1 = &mode;
+                    void *a2[2] = { &b0, &b1 };
+                    void *e2 = NULL;
+                    void *r2 = gCtx.invoke(m2, NULL, a2, &e2);
+                    L(@"arr2 = %p exc2 = %p", r2, e2);
+                    if (r2) { arr = r2; }
+                }
+            }
             if (!arr) break;
             size_t n = gCtx.alen ? gCtx.alen(arr) : 0;
             L(@"count = %zu", n);
@@ -222,10 +241,11 @@ static NSString *il2str(void *s) {
             void *m = gCtx.cgmfn(gCtx.objClass, "FindObjectsOfType", 1);
             if (!m) break;
             void *typeObj = gCtx.tgo(gCtx.cgt(gCtx.pcClass));
-            void *args[1] = { typeObj };
+            void *a0 = typeObj;
+            void *args[1] = { &a0 };
             void *exc = NULL;
             void *arr = gCtx.invoke(m, NULL, args, &exc);
-            if (!arr) { L(@"没有实例"); break; }
+            if (!arr) { L(@"没有实例 (exc=%p)", exc); break; }
             size_t n = gCtx.alen(arr);
             L(@"实例数 = %zu", n);
             void **vec = (void **)((char *)arr + 32);
