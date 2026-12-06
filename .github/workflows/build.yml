@@ -7,25 +7,52 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Build dylib
+      - name: 安装工具链
         run: |
-          chmod +x build.sh
-          ./build.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm zlib1g-dev libssl-dev
+          clang --version | head -2
 
-      - name: Upload dylib
-        uses: actions/upload-artifact@v4
+      - name: 取 iPhoneOS SDK
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
+          cd /tmp/sdks
+          git sparse-checkout set iPhoneOS16.5.sdk || git sparse-checkout set iPhoneOS16.4.sdk
+          ls -d /tmp/sdks/*.sdk
+
+      - name: 取 ldid
+        run: |
+          curl -sSL -o /tmp/ldid https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+          chmod +x /tmp/ldid || true
+          /tmp/ldid -h 2>&1 | head -2 || echo "ldid 可选"
+
+      - name: 编译 dylib
+        run: |
+          SDK=$(ls -d /tmp/sdks/*.sdk | head -1)
+          echo "SDK=$SDK"
+          clang -target arm64-apple-ios15.0 \
+            -isysroot "$SDK" \
+            -F"$SDK/System/Library/Frameworks" \
+            -I"$SDK/usr/include" \
+            -dynamiclib -fobjc-arc -O2 \
+            -fuse-ld=lld \
+            -Wl,-undefined,dynamic_lookup \
+            -o StandChillowF1.dylib \
+            src/main.m \
+            -framework Foundation -framework UIKit
+          file StandChillowF1.dylib
+          ls -la StandChillowF1.dylib
+
+      - name: 签名（ad-hoc）
+        run: |
+          /tmp/ldid -S StandChillowF1.dylib && echo "ldid ok" || echo "跳过签名（注入后由你的工具重签）"
+
+      - uses: actions/upload-artifact@v4
         with:
           name: StandChillowF1-dylib
           path: StandChillowF1.dylib
           if-no-files-found: error
-
-      - name: Summary
-        run: |
-          echo "### 编译产物" >> $GITHUB_STEP_SUMMARY
-          ls -la StandChillowF1.dylib >> $GITHUB_STEP_SUMMARY
-          file StandChillowF1.dylib >> $GITHUB_STEP_SUMMARY
