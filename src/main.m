@@ -44,7 +44,7 @@ typedef struct { float x, y, z; } V3;
 
 static struct {
     void *domain, *clientImage, *coreImage, *objClass;
-    void *pcClass, *mcClass, *wcClass, *pmClass, *hitClass, *aimClass;
+    void *pcClass, *botClass, *mcClass, *wcClass, *pmClass, *hitClass, *aimClass;
     void *tfClass, *camClass;
     fn_class_from_name cfn;
     fn_domain_get dg; fn_thread_attach ta; fn_domain_get_assemblies dga;
@@ -184,6 +184,7 @@ static int ctx_init(void) {
     C.mcClass  = C.cfn(ci, "Chillow.StandChillow.Player.Movement", "MovementController");
     C.wcClass  = C.cfn(ci, "Chillow.StandChillow.Inventory", "WeaponController");
     C.pmClass  = C.cfn(ci, "Chillow.StandChillow.Player", "PlayerManager");
+    C.botClass = C.cfn(ci, "Chillow.StandChillow.Bots.Core", "BotPlayerController");
     C.hitClass = C.cfn(ci, "Chillow.StandChillow.Player.Hit", "PlayerHitController");
     C.aimClass = C.cfn(ci, "Chillow.StandChillow.Player.Aim", "AimController");
     if (ui) {
@@ -292,6 +293,7 @@ typedef struct {
     V3    pos;
     int   posOK;
     uint8_t team;
+    int   isBot;
     char  name[64];
 } PlayerSnap;
 
@@ -302,7 +304,8 @@ static int snapshot_players(void) {
     gPlayerCount = 0;
     if (!C.pcClass) return 0;
 
-    uint64_t target = (uint64_t)C.pcClass;
+    uint64_t tPlayer = (uint64_t)C.pcClass;
+    uint64_t tBot    = (uint64_t)C.botClass;
     mach_port_t task = mach_task_self();
     vm_address_t addr = 0;
     vm_size_t size = 0;
@@ -321,7 +324,8 @@ static int snapshot_players(void) {
             uint8_t *base = (uint8_t *)addr;
             uint8_t *endp = base + size;
             for (uint8_t *q = base; q + 0x200 <= endp; q += 8) {
-                if (*(uint64_t *)q != target) continue;
+                uint64_t kv = *(uint64_t *)q;
+                if (kv != tPlayer && kv != tBot) continue;
                 rawHits++;
                 if (gPlayerCount >= MAX_PLAYERS) break;
                 char *pc = (char *)q;
@@ -344,6 +348,7 @@ static int snapshot_players(void) {
                 memset(pp, 0, sizeof(*pp));
                 pp->pc = pc;
                 pp->team = team;
+                pp->isBot = (kv == tBot) ? 1 : 0;
                 pp->mc = mc;
                 if (nm) {
                     const char *u = [nm UTF8String];
@@ -494,13 +499,13 @@ static void esp_stop(void) {
     gTV.text = gLog ?: @"";
     [self.view addSubview:gTV];
 
-    NSArray<NSString *> *names = @[@"初始化", @"玩家", @"字段PC", @"字段子", @"ESP",
-                                   @"FOV90", @"FOV130", @"自瞄角", @"导出", @"关闭"];
-    CGFloat w = 64, h = 38, gap = 5;
+    NSArray<NSString *> *names = @[@"初始化", @"玩家", @"字段PC", @"字段子", @"Bot字段",
+                                   @"ESP", @"FOV90", @"FOV130", @"自瞄角", @"导出", @"关闭"];
+    CGFloat w = 62, h = 38, gap = 4;
     for (NSInteger i = 0; i < names.count; i++) {
-        NSInteger row = i / 5, col = i % 5;
+        NSInteger row = i / 6, col = i % 6;
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(7 + col * (w + gap), r.size.height - 148 + row * (h + gap), w, h);
+        b.frame = CGRectMake(6 + col * (w + gap), r.size.height - 148 + row * (h + gap), w, h);
         [b setTitle:names[i] forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         b.titleLabel.font = [UIFont systemFontOfSize:11];
@@ -548,7 +553,7 @@ static void esp_stop(void) {
             int ok = ctx_init();
             L(@"ctx_init=%d", ok);
             L(@"domain=%p client=%p core=%p obj=%p", C.domain, C.clientImage, C.coreImage, C.objClass);
-            L(@"pc=%p mc=%p wc=%p pm=%p hit=%p aim=%p", C.pcClass, C.mcClass, C.wcClass, C.pmClass, C.hitClass, C.aimClass);
+            L(@"pc=%p bot=%p mc=%p wc=%p pm=%p hit=%p aim=%p", C.pcClass, C.botClass, C.mcClass, C.wcClass, C.pmClass, C.hitClass, C.aimClass);
             L(@"tf=%p cam=%p", C.tfClass, C.camClass);
             ensure_attach();
             L(@"main_thread_attached=yes");
@@ -576,8 +581,8 @@ static void esp_stop(void) {
             L(@"count=%d", n);
             for (int i = 0; i < gPlayerCount; i++) {
                 PlayerSnap *p = &gPlayers[i];
-                L(@"[%d] pc=%p mc=%p tf=%p team=%u name=%s posOK=%d pos=%.2f,%.2f,%.2f",
-                  i, p->pc, p->mc, p->tf, p->team, p->name, p->posOK,
+                L(@"[%d] bot=%d pc=%p mc=%p tf=%p team=%u name=%s posOK=%d pos=%.2f,%.2f,%.2f",
+                  i, p->isBot, p->pc, p->mc, p->tf, p->team, p->name, p->posOK,
                   p->pos.x, p->pos.y, p->pos.z);
             }
             break;
@@ -653,7 +658,30 @@ static void esp_stop(void) {
             }
             break;
         }
-        case 4: {   // ESP 开关
+        case 4: {    // Bot 字段
+            L(@"\n=== FIELDS BotPlayerController ===");
+            if (!C.botClass) { L(@"no bot class"); break; }
+            int np = snapshot_players();
+            void *sample = NULL;
+            for (int i = 0; i < np; i++) if (gPlayers[i].isBot) { sample = gPlayers[i].pc; break; }
+            L(@"sample_bot=%p accepted=%d", sample, np);
+            void *it = NULL, *f;
+            while ((f = C.cgf(C.botClass, &it)) != NULL) {
+                size_t off = C.fgo(f);
+                const char *fn = C.fgn(f);
+                const char *tn = "?";
+                void *ty = C.fgt ? C.fgt(f) : NULL;
+                if (ty && C.tgn) tn = C.tgn(ty);
+                if (sample) {
+                    uint32_t raw = *(uint32_t *)((char *)sample + off);
+                    L(@"  +0x%-4zx %-30s %-14s raw=0x%08X", off, tn, fn ? fn : "?", raw);
+                } else {
+                    L(@"  +0x%-4zx %-30s %s", off, tn, fn ? fn : "?");
+                }
+            }
+            break;
+        }
+        case 5: {   // ESP 开关
             if (gESPOn) {
                 esp_stop();
                 L(@"\n=== ESP OFF ===");
@@ -663,7 +691,7 @@ static void esp_stop(void) {
             }
             break;
         }
-        case 5: {   // FOV 90
+        case 6: {   // FOV 90
             void *cam = camera_main();
             L(@"\n=== FOV -> 90 (cam=%p) ===", cam);
             if (cam) {
@@ -680,7 +708,7 @@ static void esp_stop(void) {
             }
             break;
         }
-        case 6: {   // FOV 130
+        case 7: {   // FOV 130
             void *cam = camera_main();
             L(@"\n=== FOV -> 130 ===");
             if (cam) {
@@ -697,7 +725,7 @@ static void esp_stop(void) {
             }
             break;
         }
-        case 7: {   // 读自瞄角度
+        case 8: {   // 读自瞄角度
             L(@"\n=== AIM ANGLES ===");
             int np = snapshot_players();
             for (int i = 0; i < np && i < 4; i++) {
@@ -714,7 +742,7 @@ static void esp_stop(void) {
             }
             break;
         }
-        case 8: {   // 导出
+        case 9: {   // 导出
             if (!gDumpPath) {
                 L(@"\n没有文件（先点初始化）");
                 break;
