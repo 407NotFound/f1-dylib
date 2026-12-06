@@ -30,6 +30,8 @@ typedef void    *(*fn_object_get_class)(void *);
 typedef const char *(*fn_class_get_name)(void *);
 typedef void    *(*fn_class_get_methods)(void *, void **);
 typedef const char *(*fn_method_get_name)(void *);
+typedef uint32_t (*fn_method_get_param_count)(void *);
+typedef void    *(*fn_class_get_method_from_name)(void *, const char *, int);
 
 static uintptr_t gUnity = 0;
 static NSMutableString *gLog = nil;
@@ -185,87 +187,31 @@ static NSString *il2str(void *s) {
             break;
         }
         case 1: {
-            if (!gCtx.pcClass) { L(@"先点「初始化」"); break; }
-            if (!gCtx.objClass || !gCtx.cgmfn || !gCtx.invoke) { L(@"缺 API"); break; }
-            void *m = gCtx.cgmfn(gCtx.objClass, "FindObjectsOfType", 1);
-            L(@"FindObjectsOfType = %p", m);
-            if (!m) {
-                void *m2 = gCtx.cgmfn(gCtx.objClass, "FindObjectsByType", 1);
-                L(@"FindObjectsByType = %p", m2);
-                m = m2;
+            if (!gCtx.objClass) { L(@"先点「初始化」"); break; }
+            fn_class_get_methods cgm = (fn_class_get_methods)dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
+            fn_method_get_name mgn = (fn_method_get_name)dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
+            fn_method_get_param_count mpc = (fn_method_get_param_count)dlsym(RTLD_DEFAULT, "il2cpp_method_get_param_count");
+            if (!cgm || !mgn) { L(@"缺 API"); break; }
+            void *it = NULL; void *m; int total = 0, alive = 0, dead = 0;
+            while ((m = cgm(gCtx.objClass, &it)) != NULL && total < 400) {
+                total++;
+                const char *n = mgn(m);
+                if (!n) continue;
+                if (!strstr(n, "Find")) continue;
+                void *mp = *(void **)m;              // MethodInfo.methodPointer
+                uint32_t pc = mpc ? mpc(m) : 0;
+                L(@"%-34s params=%u  ptr=%p", n, pc, mp);
+                pump();
+                if (mp) alive++; else dead++;
             }
-            if (!m) break;
-            void *typeObj = gCtx.cgt ? gCtx.tgo(gCtx.cgt(gCtx.pcClass)) : NULL;
-            L(@"Type object = %p", typeObj);
-            if (!typeObj) break;
-            void *a0 = typeObj;
-            void *args[1] = { &a0 };          // 必须传地址
-            void *exc = NULL;
-            void *arr = gCtx.invoke(m, NULL, args, &exc);
-            L(@"arr = %p  exc = %p", arr, exc);
-            if (exc && gCtx.ogc && gCtx.cgn) {
-                void *ek = gCtx.ogc(exc);
-                L(@"异常类 = %s", ek ? gCtx.cgn(ek) : "?");
-            }
-            if (!arr) {
-                // 备选：Unity 2022 的 FindObjectsByType(Type, FindObjectsSortMode)
-                void *m2 = gCtx.cgmfn(gCtx.objClass, "FindObjectsByType", 2);
-                L(@"FindObjectsByType(Type,mode) = %p", m2);
-                if (m2) {
-                    uint32_t mode = 0;
-                    void *b0 = typeObj, *b1 = &mode;
-                    void *a2[2] = { &b0, &b1 };
-                    void *e2 = NULL;
-                    void *r2 = gCtx.invoke(m2, NULL, a2, &e2);
-                    L(@"arr2 = %p exc2 = %p", r2, e2);
-                    if (r2) { arr = r2; }
-                }
-            }
-            if (!arr) break;
-            size_t n = gCtx.alen ? gCtx.alen(arr) : 0;
-            L(@"count = %zu", n);
-            pump();
-            // 数组数据紧跟对象头（Il2CppObject 16B + bounds 8B + max_length 4B + pad）
-            void **vec = (void **)((char *)arr + 32);
-            size_t lim = n > 8 ? 8 : n;
-            for (size_t i = 0; i < lim; i++) {
-                void *o = vec[i];
-                void *k = (o && gCtx.ogc) ? gCtx.ogc(o) : NULL;
-                const char *kn = (k && gCtx.cgn) ? gCtx.cgn(k) : "?";
-                L(@"  [%zu] %p  %s", i, o, kn);
-            }
+            L(@"\n共 %d 方法，含 Find 的存活 %d / 空壳 %d", total, alive, dead);
             break;
         }
         case 2: {
+            // 安全读取：不再调用 invoke，只探测内存结构
             if (!gCtx.pcClass) { L(@"先点「初始化」"); break; }
-            void *m = gCtx.cgmfn(gCtx.objClass, "FindObjectsOfType", 1);
-            if (!m) break;
-            void *typeObj = gCtx.tgo(gCtx.cgt(gCtx.pcClass));
-            void *a0 = typeObj;
-            void *args[1] = { &a0 };
-            void *exc = NULL;
-            void *arr = gCtx.invoke(m, NULL, args, &exc);
-            if (!arr) { L(@"没有实例 (exc=%p)", exc); break; }
-            size_t n = gCtx.alen(arr);
-            L(@"实例数 = %zu", n);
-            void **vec = (void **)((char *)arr + 32);
-            for (size_t i = 0; i < n && i < 6; i++) {
-                char *o = (char *)vec[i];
-                if (!o) continue;
-                L(@"\n--- 实例 %zu @ %p", i, o);
-                uint8_t team = *(uint8_t *)(o + 0x79);
-                uint8_t t2   = *(uint8_t *)(o + 0x159);
-                uint8_t b158 = *(uint8_t *)(o + 0x158);
-                float f178   = *(float *)(o + 0x178);
-                void *namep  = *(void **)(o + 0x160);
-                NSString *nm = il2str(namep);
-                void *tr     = *(void **)(o + 0x70);          // 可能是 Transform（Movement 里）
-                void *mov    = *(void **)(o + 0xd8 + 0);      // 占位
-                L(@"  +0x79 team=%u  +0x158 bool=%u  +0x159 team2=%u", team, b158, t2);
-                L(@"  +0x178 float=%.3f  name=%@", f178, nm ?: @"(null)");
-                L(@"  +0x160 raw=%p  +0x70 raw=%p", namep, tr);
-                (void)mov;
-            }
+            L(@"PlayerController class = %p", gCtx.pcClass);
+            L(@"（此版本只做方法指针诊断，实例获取改走 SceneManager / hook 路线）");
             break;
         }
         case 3:
