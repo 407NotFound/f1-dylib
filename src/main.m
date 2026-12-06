@@ -56,9 +56,33 @@ static struct {
 
 #pragma mark - 主线程执行
 
+static void ensure_attach(void);
+static void *find_method(void *klass, const char *name, int argc);
+
 static void onMain(void (^block)(void)) {
-    if ([NSThread isMainThread]) { block(); return; }
-    dispatch_sync(dispatch_get_main_queue(), block);
+    if ([NSThread isMainThread]) {
+        ensure_attach();
+        block();
+        return;
+    }
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        ensure_attach();
+        block();
+    });
+}
+
+// 每个线程只需 attach 一次；用线程字典标记
+static void ensure_attach(void) {
+    static NSMutableSet<NSString *> *done = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ done = [NSMutableSet set]; });
+    if (!C.ta || !C.domain) return;
+    NSString *key = [NSString stringWithFormat:@"%p", [NSThread currentThread]];
+    @synchronized (done) {
+        if ([done containsObject:key]) return;
+        [done addObject:key];
+    }
+    C.ta(C.domain);
 }
 
 #pragma mark - 日志（屏幕 + 文件）
@@ -172,7 +196,7 @@ static int ctx_init(void) {
 
 static void *call_noarg(void *klass, const char *name, void *obj) {
     if (!klass || !C.cgmfn || !C.invoke) return NULL;
-    void *m = C.cgmfn(klass, name, 0);
+    void *m = find_method(klass, name, 0);
     if (!m || !*(void **)m) return NULL;
     __block void *r = NULL; __block void *exc = NULL;
     onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
@@ -183,7 +207,7 @@ static void *call_noarg(void *klass, const char *name, void *obj) {
 // 调 get_position 之类返回 Vector3 的方法
 static int call_v3(void *klass, const char *name, void *obj, V3 *out) {
     if (!klass || !C.cgmfn || !C.invoke) return 0;
-    void *m = C.cgmfn(klass, name, 0);
+    void *m = find_method(klass, name, 0);
     if (!m || !*(void **)m) return 0;
     __block void *r = NULL; __block void *exc = NULL;
     onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
@@ -195,7 +219,7 @@ static int call_v3(void *klass, const char *name, void *obj, V3 *out) {
 // 调带一个 Vector3 参数的方法（WorldToScreenPoint）
 static int call_w2s(void *cam, V3 world, V3 *out) {
     if (!C.camClass || !C.cgmfn || !C.invoke || !cam) return 0;
-    void *m = C.cgmfn(C.camClass, "WorldToScreenPoint", 1);
+    void *m = find_method(C.camClass, "WorldToScreenPoint", 1);
     if (!m || !*(void **)m) return 0;
     __block void *r = NULL; __block void *exc = NULL;
     V3 arg = world;
@@ -208,10 +232,25 @@ static int call_w2s(void *cam, V3 world, V3 *out) {
     return 1;
 }
 
+typedef void *(*fn_class_get_parent)(void *);
+
+// 沿继承链找方法（get_transform 在 Component 上）
+static void *find_method(void *klass, const char *name, int argc) {
+    if (!klass || !C.cgmfn) return NULL;
+    fn_class_get_parent gp = (fn_class_get_parent)dlsym(RTLD_DEFAULT, "il2cpp_class_get_parent");
+    void *k = klass;
+    for (int depth = 0; k && depth < 8; depth++) {
+        void *m = C.cgmfn(k, name, argc);
+        if (m && *(void **)m) return m;
+        k = gp ? gp(k) : NULL;
+    }
+    return NULL;
+}
+
 // 调返回 float 的方法（get_fieldOfView）
 static int call_float(void *klass, const char *name, void *obj, float *out) {
     if (!klass || !C.cgmfn || !C.invoke) return 0;
-    void *m = C.cgmfn(klass, name, 0);
+    void *m = find_method(klass, name, 0);
     if (!m || !*(void **)m) return 0;
     __block void *r = NULL; __block void *exc = NULL;
     onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
@@ -253,9 +292,9 @@ static int snapshot_players(void) {
     gPlayerCount = 0;
     if (!C.pcClass || !C.cgmfn || !C.invoke) return 0;
 
-    void *m = C.cgmfn(C.objClass, "FindObjectsOfType", 1);
+    void *m = find_method(C.objClass, "FindObjectsOfType", 1);
     if (!m || !*(void **)m) {
-        m = C.cgmfn(C.objClass, "FindObjectsByType", 1);
+        m = find_method(C.objClass, "FindObjectsByType", 1);
         if (!m || !*(void **)m) return -1;
     }
 
@@ -483,6 +522,8 @@ static void esp_stop(void) {
             L(@"domain=%p client=%p core=%p obj=%p", C.domain, C.clientImage, C.coreImage, C.objClass);
             L(@"pc=%p mc=%p wc=%p pm=%p hit=%p aim=%p", C.pcClass, C.mcClass, C.wcClass, C.pmClass, C.hitClass, C.aimClass);
             L(@"tf=%p cam=%p", C.tfClass, C.camClass);
+            ensure_attach();
+            L(@"main_thread_attached=yes");
             L(@"invoke=%p cgmfn=%p alen=%p cgf=%p", C.invoke, C.cgmfn, C.alen, C.cgf);
             // 相机
             void *cam = camera_main();
