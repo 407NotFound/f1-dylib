@@ -58,6 +58,8 @@ static struct {
     fn_field_get_type fgt; fn_type_get_name tgn;
 } C;
 
+static void L(NSString *fmt, ...);
+
 #pragma mark - 崩溃保护
 
 static sigjmp_buf gJmp;
@@ -111,7 +113,6 @@ static BOOL guarded(NSString *phase, void (^blk)(void)) {
 
 #pragma mark - 主线程执行
 
-static void L(NSString *fmt, ...);
 static void ensure_attach(void);
 static void *find_method(void *klass, const char *name, int argc);
 static void *method_ptr(void *klass, const char *name, int argc);
