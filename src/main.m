@@ -361,11 +361,13 @@ static void probe_heap_scan(void) {
             L(@"\n=== ⑨堆扫描 ===");
             probe_heap_scan();
             break;
-        case 99:
+        case 99: {
+            __weak UIViewController *weakSelf = self;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self dismissViewControllerAnimated:YES completion:nil];
+                [weakSelf dismissViewControllerAnimated:YES completion:nil];
             });
             return;
+        }
         default:
             [gLog setString:@""];
             break;
