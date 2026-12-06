@@ -22,6 +22,12 @@ typedef void    *(*fn_class_get_methods)(void *klass, void **iter);
 typedef size_t   (*fn_class_get_method_count)(void *klass);   // 非标准，仅试探
 typedef void    *(*fn_method_get_name)(void *method);
 typedef uint32_t (*fn_method_get_param_count)(void *method);
+typedef void    *(*fn_class_get_fields)(void *klass, void **iter);
+typedef const char *(*fn_field_get_name)(void *field);
+typedef size_t   (*fn_field_get_offset)(void *field);
+typedef void    *(*fn_field_get_type)(void *field);
+typedef const char *(*fn_type_get_name)(void *type);
+typedef void    *(*fn_class_get_type)(void *klass);
 
 static uintptr_t gUnity = 0;
 static NSMutableString *gLog = nil;
@@ -190,50 +196,60 @@ static uintptr_t scan_str(uintptr_t base, const char *needle) {
             fn_assembly_get_image agi = (fn_assembly_get_image)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
             fn_image_get_name ign = (fn_image_get_name)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
             fn_class_from_name cfn = (fn_class_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
-            fn_image_get_class_count icc = (fn_image_get_class_count)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
-            fn_image_get_class igc = (fn_image_get_class)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
-            fn_class_get_name cgn = (fn_class_get_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+            fn_class_get_fields cgf = (fn_class_get_fields)dlsym(RTLD_DEFAULT, "il2cpp_class_get_fields");
+            fn_field_get_name fgn = (fn_field_get_name)dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
+            fn_field_get_offset fgo = (fn_field_get_offset)dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
+            fn_field_get_type fgt = (fn_field_get_type)dlsym(RTLD_DEFAULT, "il2cpp_field_get_type");
+            fn_type_get_name tgn = (fn_type_get_name)dlsym(RTLD_DEFAULT, "il2cpp_type_get_name");
             fn_class_get_methods cgm = (fn_class_get_methods)dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
             fn_method_get_name mgn = (fn_method_get_name)dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
+            fn_method_get_param_count mpc = (fn_method_get_param_count)dlsym(RTLD_DEFAULT, "il2cpp_method_get_param_count");
+
             if (!dg || !dga || !cfn) { L(@"API 不足"); break; }
             void *dom = dg();
             if (!dom) { L(@"no domain"); break; }
             if (ta) ta(dom);
             size_t n = 0;
             void **asms = dga(dom, &n);
-            void *csImage = NULL;
-            for (size_t i = 0; i < n && i < 300; i++) {
+            void *target = NULL;
+            for (size_t i = 0; i < n; i++) {
                 void *img = agi ? agi(asms[i]) : NULL;
                 const char *nm = (img && ign) ? ign(img) : NULL;
-                if (nm && strstr(nm, "Assembly-CSharp") && !strstr(nm, "Firstpass")) { csImage = img; break; }
-                if (nm && strstr(nm, "Assembly-CSharp") && !csImage) csImage = img;
+                if (nm && strcmp(nm, "Chillow.StandChillow.Client.dll") == 0) { target = img; break; }
             }
-            L(@"Assembly-CSharp image = %p", csImage);
-            if (!csImage) break;
+            L(@"Client.dll image = %p", target);
+            if (!target) { L(@"没找到 Chillow.StandChillow.Client.dll"); break; }
 
-            struct { const char *ns, *cls; } targets[] = {
+            struct { const char *ns, *cls; } ts[] = {
                 {"Chillow.StandChillow.Player", "PlayerController"},
                 {"Chillow.StandChillow.Inventory", "WeaponController"},
                 {"Chillow.StandChillow.Player.Movement", "MovementController"},
             };
             for (int t = 0; t < 3; t++) {
-                void *k = cfn(csImage, targets[t].ns, targets[t].cls);
-                L(@"\n%s.%s = %p", targets[t].ns, targets[t].cls, k);
+                void *k = cfn(target, ts[t].ns, ts[t].cls);
+                L(@"\n== %s = %p", ts[t].cls, k);
                 if (!k) continue;
+                if (cgf && fgn && fgo) {
+                    void *it = NULL; void *f; int c = 0;
+                    while ((f = cgf(k, &it)) != NULL && c < 60) {
+                        const char *fn2 = fgn(f);
+                        size_t off = fgo(f);
+                        const char *tn = "?";
+                        if (fgt && tgn) { void *ty = fgt(f); if (ty) tn = tgn(ty); }
+                        L(@"  +0x%-4zx %-24s %s", off, tn ? tn : "?", fn2 ? fn2 : "?");
+                        c++;
+                    }
+                    L(@"  -- %d 字段", c);
+                }
                 if (cgm && mgn) {
-                    void *iter = NULL;
-                    int cnt = 0;
-                    void *m;
-                    while ((m = cgm(k, &iter)) != NULL && cnt < 8) {
+                    void *it = NULL; void *m; int c = 0;
+                    while ((m = cgm(k, &it)) != NULL && c < 20) {
                         const char *mn = mgn(m);
-                        L(@"     m: %s", mn ? mn : "?");
-                        cnt++;
+                        uint32_t pc = mpc ? mpc(m) : 0;
+                        L(@"  m %s/%u", mn ? mn : "?", pc);
+                        c++;
                     }
                 }
-            }
-            if (icc && igc && cgn) {
-                size_t cc = icc(csImage);
-                L(@"\nAssembly-CSharp class count = %zu", cc);
             }
             break;
         }
