@@ -111,6 +111,7 @@ static BOOL guarded(NSString *phase, void (^blk)(void)) {
 
 #pragma mark - 主线程执行
 
+static void L(NSString *fmt, ...);
 static void ensure_attach(void);
 static void *find_method(void *klass, const char *name, int argc);
 static void *method_ptr(void *klass, const char *name, int argc);
