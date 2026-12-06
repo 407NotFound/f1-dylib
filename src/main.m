@@ -1,14 +1,12 @@
-// StandChillow F1 — v7 全量探测版
-// 1) 悬浮窗：hitTest 穿透（没点中按钮 = 事件交给游戏），方向跟随横屏
-// 2) 10 个探测块，每个独立、崩了不影响其他，最后一行就是死点
+// StandChillow F1 — v8
+// 数据落文件版：初始化建 txt，每个按钮实时写入，最后导出分享
+// 主线程调用 Unity API（修掉 v5/v6 的 ExecutionEngineException）
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
-#import <mach/mach.h>
-#import <mach/vm_region.h>
 
 #pragma mark - il2cpp 签名
 
@@ -30,20 +28,69 @@ typedef void    *(*fn_runtime_invoke)(void *, void *, void **, void **);
 typedef size_t   (*fn_array_length)(void *);
 typedef void    *(*fn_object_get_class)(void *);
 typedef const char *(*fn_class_get_name)(void *);
-typedef const char *(*fn_class_get_namespace)(void *);
-typedef void    *(*fn_class_get_methods)(void *, void **);
-typedef const char *(*fn_method_get_name)(void *);
-typedef uint32_t (*fn_method_get_param_count)(void *);
-typedef size_t   (*fn_image_get_class_count)(void *);
-typedef void    *(*fn_image_get_class)(void *, size_t);
-typedef void     (*fn_field_static_get_value)(void *, void *);
-typedef void    *(*fn_class_get_parent)(void *);
-typedef int32_t  (*fn_class_get_flags)(void *);
+
+#pragma mark - 全局
 
 static uintptr_t gUnity = 0;
 static NSMutableString *gLog = nil;
 static UITextView *gTV = nil;
-static UIScrollView *gScroll = nil;
+static NSString *gDumpPath = nil;
+static NSUInteger gFileBytes = 0;
+static const NSUInteger kMaxFileBytes = 4 * 1024 * 1024;   // 4MB 上限
+
+typedef struct { float x, y, z; } V3;
+
+static struct {
+    void *domain, *clientImage, *coreImage, *objClass;
+    void *pcClass, *mcClass, *wcClass, *pmClass, *hitClass, *aimClass;
+    void *tfClass, *camClass;
+    fn_class_from_name cfn;
+    fn_domain_get dg; fn_thread_attach ta; fn_domain_get_assemblies dga;
+    fn_assembly_get_image agi; fn_image_get_name ign;
+    fn_class_get_method_from_name cgmfn; fn_runtime_invoke invoke;
+    fn_class_get_type cgt; fn_type_get_object tgo;
+    fn_array_length alen; fn_object_get_class ogc; fn_class_get_name cgn;
+    fn_class_get_fields cgf; fn_field_get_name fgn; fn_field_get_offset fgo;
+    fn_field_get_type fgt; fn_type_get_name tgn;
+} C;
+
+#pragma mark - 主线程执行
+
+static void onMain(void (^block)(void)) {
+    if ([NSThread isMainThread]) { block(); return; }
+    dispatch_sync(dispatch_get_main_queue(), block);
+}
+
+#pragma mark - 日志（屏幕 + 文件）
+
+static void openDumpFile(void) {
+    if (gDumpPath) return;
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!dir) dir = NSTemporaryDirectory();
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"MMdd_HHmmss";
+    NSString *name = [NSString stringWithFormat:@"f1_dump_%@.txt", [df stringFromDate:[NSDate date]]];
+    gDumpPath = [dir stringByAppendingPathComponent:name];
+    [[NSString stringWithFormat:@"# F1 v8 dump  %@\n# 设备 %@ / iOS %@\n\n",
+       [NSDate date], [[UIDevice currentDevice] model], [[UIDevice currentDevice] systemVersion]]
+     writeToFile:gDumpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    gFileBytes = 0;
+}
+
+static void appendToFile(NSString *text) {
+    if (!gDumpPath || gFileBytes > kMaxFileBytes) return;
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:gDumpPath];
+    if (!fh) return;
+    @try {
+        [fh seekToEndOfFile];
+        NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
+        [fh writeData:d];
+        gFileBytes += d.length;
+    } @catch (NSException *e) {
+    } @finally {
+        [fh closeFile];
+    }
+}
 
 static void L(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -51,45 +98,21 @@ static void L(NSString *fmt, ...) {
     va_end(ap);
     if (!gLog) gLog = [NSMutableString new];
     [gLog appendFormat:@"%@\n", s];
+    appendToFile([s stringByAppendingString:@"\n"]);
 }
-static void pump(void) {
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        if (gTV) { gTV.text = gLog ?: @""; }
-        if (gScroll) {
-            CGFloat h = gTV.contentSize.height;
-            [gScroll setContentSize:CGSizeMake(gScroll.bounds.size.width, h + 40)];
+
+static void flush(void) {
+    NSString *snapshot = gLog ? [gLog copy] : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gTV) {
+            gTV.text = snapshot;
+            if (snapshot.length > 0)
+                [gTV scrollRangeToVisible:NSMakeRange(snapshot.length - 1, 1)];
         }
     });
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
 }
 
-static uintptr_t unity_base(void) {
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (nm && strstr(nm, "UnityFramework")) return (uintptr_t)_dyld_get_image_header(i);
-    }
-    return 0;
-}
-
-#pragma mark - 上下文
-
-static struct {
-    void *domain, *clientImage, *coreImage, *objClass;
-    void *pcClass, *mcClass, *wcClass, *pmClass, *hitClass, *aimClass;
-    void *tfClass, *camClass, *goClass;
-    fn_class_from_name cfn;
-    fn_domain_get dg; fn_thread_attach ta; fn_domain_get_assemblies dga;
-    fn_assembly_get_image agi; fn_image_get_name ign;
-    fn_class_get_methods cgm; fn_method_get_name mgn;
-    fn_method_get_param_count mpc;
-    fn_class_get_fields cgf; fn_field_get_name fgn; fn_field_get_offset fgo;
-    fn_field_get_type fgt; fn_type_get_name tgn;
-    fn_class_get_type cgt; fn_type_get_object tgo;
-    fn_class_get_method_from_name cgmfn; fn_runtime_invoke invoke;
-    fn_array_length alen; fn_object_get_class ogc; fn_class_get_name cgn;
-    fn_field_static_get_value fsv;
-} C;
+#pragma mark - 初始化上下文
 
 static int ctx_init(void) {
     memset(&C, 0, sizeof(C));
@@ -99,27 +122,28 @@ static int ctx_init(void) {
     C.agi   = (fn_assembly_get_image)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
     C.ign   = (fn_image_get_name)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
     C.cfn   = (fn_class_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
-    C.cgm   = (fn_class_get_methods)dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
-    C.mgn   = (fn_method_get_name)dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
-    C.mpc   = (fn_method_get_param_count)dlsym(RTLD_DEFAULT, "il2cpp_method_get_param_count");
+    C.cgmfn = (fn_class_get_method_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+    C.invoke= (fn_runtime_invoke)dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
+    C.cgt   = (fn_class_get_type)dlsym(RTLD_DEFAULT, "il2cpp_class_get_type");
+    C.tgo   = (fn_type_get_object)dlsym(RTLD_DEFAULT, "il2cpp_type_get_object");
+    C.alen  = (fn_array_length)dlsym(RTLD_DEFAULT, "il2cpp_array_length");
+    C.ogc   = (fn_object_get_class)dlsym(RTLD_DEFAULT, "il2cpp_object_get_class");
+    C.cgn   = (fn_class_get_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
     C.cgf   = (fn_class_get_fields)dlsym(RTLD_DEFAULT, "il2cpp_class_get_fields");
     C.fgn   = (fn_field_get_name)dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
     C.fgo   = (fn_field_get_offset)dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
     C.fgt   = (fn_field_get_type)dlsym(RTLD_DEFAULT, "il2cpp_field_get_type");
     C.tgn   = (fn_type_get_name)dlsym(RTLD_DEFAULT, "il2cpp_type_get_name");
-    C.cgt   = (fn_class_get_type)dlsym(RTLD_DEFAULT, "il2cpp_class_get_type");
-    C.tgo   = (fn_type_get_object)dlsym(RTLD_DEFAULT, "il2cpp_type_get_object");
-    C.cgmfn = (fn_class_get_method_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
-    C.invoke= (fn_runtime_invoke)dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
-    C.alen  = (fn_array_length)dlsym(RTLD_DEFAULT, "il2cpp_array_length");
-    C.ogc   = (fn_object_get_class)dlsym(RTLD_DEFAULT, "il2cpp_object_get_class");
-    C.cgn   = (fn_class_get_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
-    C.fsv   = (fn_field_static_get_value)dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
     if (!C.dg || !C.dga || !C.cfn) return 0;
-    C.domain = C.dg();
-    if (!C.domain) return 0;
-    if (C.ta) C.ta(C.domain);
-    size_t n = 0; void **asms = C.dga(C.domain, &n);
+
+    __block void *dom = NULL;
+    onMain(^{ dom = C.dg(); });
+    if (!dom) return 0;
+    C.domain = dom;
+    if (C.ta) onMain(^{ C.ta(dom); });
+
+    __block size_t n = 0; __block void **asms = NULL;
+    onMain(^{ asms = C.dga(dom, &n); });
     for (size_t i = 0; i < n; i++) {
         void *img = C.agi ? C.agi(asms[i]) : NULL;
         const char *nm = (img && C.ign) ? C.ign(img) : NULL;
@@ -128,6 +152,7 @@ static int ctx_init(void) {
         if (!C.coreImage   && !strcmp(nm, "UnityEngine.CoreModule.dll"))   C.coreImage = img;
     }
     if (!C.clientImage) return 0;
+
     void *ci = C.clientImage, *ui = C.coreImage;
     C.pcClass  = C.cfn(ci, "Chillow.StandChillow.Player", "PlayerController");
     C.mcClass  = C.cfn(ci, "Chillow.StandChillow.Player.Movement", "MovementController");
@@ -139,112 +164,246 @@ static int ctx_init(void) {
         C.objClass = C.cfn(ui, "UnityEngine", "Object");
         C.tfClass  = C.cfn(ui, "UnityEngine", "Transform");
         C.camClass = C.cfn(ui, "UnityEngine", "Camera");
-        C.goClass  = C.cfn(ui, "UnityEngine", "GameObject");
     }
     return C.pcClass != NULL;
 }
 
-static void dump_fields(const char *tag, void *klass, int limit) {
-    if (!klass) { L(@"[%s] class = NULL", tag); return; }
-    L(@"\n### %s @ %p", tag, klass);
-    if (!C.cgf || !C.fgn || !C.fgo) return;
-    void *it = NULL; void *f; int c = 0;
-    while ((f = C.cgf(klass, &it)) != NULL && c < limit) {
-        const char *fn = C.fgn(f);
-        size_t off = C.fgo(f);
-        const char *tn = "?";
-        if (C.fgt && C.tgn) { void *t = C.fgt(f); if (t) tn = C.tgn(t); }
-        L(@"  +0x%-4zx %-42s %s", off, tn ? tn : "?", fn ? fn : "?");
-        c++;
-    }
-    L(@"  -- %d 字段", c);
-    pump();
+#pragma mark - Unity 取值
+
+static void *call_noarg(void *klass, const char *name, void *obj) {
+    if (!klass || !C.cgmfn || !C.invoke) return NULL;
+    void *m = C.cgmfn(klass, name, 0);
+    if (!m || !*(void **)m) return NULL;
+    __block void *r = NULL; __block void *exc = NULL;
+    onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
+    if (exc) return NULL;
+    return r;
 }
 
-static void dump_method_ptrs(const char *tag, void *klass, int limit) {
-    if (!klass || !C.cgm || !C.mgn) { L(@"[%s] 不可用", tag); return; }
-    L(@"\n### %s 方法指针", tag);
-    void *it = NULL; void *m; int c = 0, alive = 0;
-    while ((m = C.cgm(klass, &it)) != NULL && c < limit) {
-        const char *n = C.mgn(m);
-        void *mp = *(void **)m;
-        if (mp) alive++;
-        L(@"  %-22s p%-2u ptr=%p", n ? n : "?", C.mpc ? C.mpc(m) : 0, mp);
-        c++;
-        if (c % 20 == 0) pump();
-    }
-    L(@"  -- %d/%d 存活", alive, c);
+// 调 get_position 之类返回 Vector3 的方法
+static int call_v3(void *klass, const char *name, void *obj, V3 *out) {
+    if (!klass || !C.cgmfn || !C.invoke) return 0;
+    void *m = C.cgmfn(klass, name, 0);
+    if (!m || !*(void **)m) return 0;
+    __block void *r = NULL; __block void *exc = NULL;
+    onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
+    if (!r || exc) return 0;
+    memcpy(out, r, sizeof(V3));
+    return 1;
 }
 
-#pragma mark - 探测块
+// 调带一个 Vector3 参数的方法（WorldToScreenPoint）
+static int call_w2s(void *cam, V3 world, V3 *out) {
+    if (!C.camClass || !C.cgmfn || !C.invoke || !cam) return 0;
+    void *m = C.cgmfn(C.camClass, "WorldToScreenPoint", 1);
+    if (!m || !*(void **)m) return 0;
+    __block void *r = NULL; __block void *exc = NULL;
+    V3 arg = world;
+    onMain(^{
+        void *args[1] = { &arg };
+        r = C.invoke(m, cam, args, &exc);
+    });
+    if (!r || exc) return 0;
+    memcpy(out, r, sizeof(V3));
+    return 1;
+}
 
-static void probe_classes(int maxOut) {
-    if (!C.clientImage) { L(@"no client image"); return; }
-    fn_image_get_class_count icc = (fn_image_get_class_count)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
-    fn_image_get_class igc = (fn_image_get_class)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
-    fn_class_get_namespace cgns = (fn_class_get_namespace)dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace");
-    if (!icc || !igc || !C.cgn) { L(@"缺 image/class 枚举 API"); return; }
-    size_t n = icc(C.clientImage);
-    L(@"Client.dll 类总数 = %zu", n);
-    size_t out = 0;
-    for (size_t i = 0; i < n && out < maxOut; i++) {
-        void *k = igc(C.clientImage, i);
-        if (!k) continue;
-        const char *nm = C.cgn(k);
-        const char *ns = cgns ? cgns(k) : "";
-        if (!nm) continue;
-        // 只打印含关键词的类
-        if (strstr(nm, "Player") || strstr(nm, "Weapon") || strstr(nm, "Hit") ||
-            strstr(nm, "Aim") || strstr(nm, "Camera") || strstr(nm, "Movement") ||
-            strstr(nm, "Network") || strstr(nm, "Manager") || strstr(nm, "Bot")) {
-            L(@"  %s.%s", ns, nm);
-            out++;
-            if (out % 20 == 0) pump();
+// 调返回 float 的方法（get_fieldOfView）
+static int call_float(void *klass, const char *name, void *obj, float *out) {
+    if (!klass || !C.cgmfn || !C.invoke) return 0;
+    void *m = C.cgmfn(klass, name, 0);
+    if (!m || !*(void **)m) return 0;
+    __block void *r = NULL; __block void *exc = NULL;
+    onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
+    if (!r || exc) return 0;
+    *out = *(float *)r;
+    return 1;
+}
+
+static void *camera_main(void) {
+    return call_noarg(C.camClass, "get_main", NULL);
+}
+
+static NSString *il2str(void *s) {
+    if (!s) return nil;
+    int32_t len = *(int32_t *)((char *)s + 16);
+    if (len <= 0 || len > 256) return nil;
+    const uint16_t *ch = (const uint16_t *)((char *)s + 20);
+    return [[NSString alloc] initWithCharacters:(const unichar *)ch length:len];
+}
+
+#pragma mark - 玩家枚举
+
+#define MAX_PLAYERS 24
+
+typedef struct {
+    void *pc;        // PlayerController*
+    void *mc;        // MovementController*
+    void *tf;        // Transform*
+    V3    pos;
+    int   posOK;
+    uint8_t team;
+    char  name[64];
+} PlayerSnap;
+
+static PlayerSnap gPlayers[MAX_PLAYERS];
+static int gPlayerCount = 0;
+
+static int snapshot_players(void) {
+    gPlayerCount = 0;
+    if (!C.pcClass || !C.cgmfn || !C.invoke) return 0;
+
+    void *m = C.cgmfn(C.objClass, "FindObjectsOfType", 1);
+    if (!m || !*(void **)m) {
+        m = C.cgmfn(C.objClass, "FindObjectsByType", 1);
+        if (!m || !*(void **)m) return -1;
+    }
+
+    __block void *arr = NULL; __block void *exc = NULL;
+    onMain(^{
+        void *t = C.cgt ? C.tgo(C.cgt(C.pcClass)) : NULL;
+        if (!t) return;
+        void *a0 = t;
+        void *args[1] = { &a0 };
+        arr = C.invoke(m, NULL, args, &exc);
+    });
+    if (!arr || exc) return -2;
+
+    size_t n = C.alen ? C.alen(arr) : 0;
+    if (n > MAX_PLAYERS) n = MAX_PLAYERS;
+    void **vec = (void **)((char *)arr + 32);
+
+    for (size_t i = 0; i < n; i++) {
+        char *pc = (char *)vec[i];
+        if (!pc) continue;
+        PlayerSnap *p = &gPlayers[gPlayerCount];
+        memset(p, 0, sizeof(*p));
+        p->pc = pc;
+        p->team = *(uint8_t *)(pc + 0x79);
+        void *nameObj = *(void **)(pc + 0x160);
+        NSString *ns = il2str(nameObj);
+        if (ns) {
+            const char *utf = [ns UTF8String];
+            if (utf) { strncpy(p->name, utf, sizeof(p->name) - 1); }
         }
+        // MovementController 在 +0xe8
+        p->mc = *(void **)(pc + 0xe8);
+        if (p->mc) {
+            // characterTransform 在 +0x70
+            p->tf = *(void **)(p->mc + 0x70);
+            if (p->tf) p->posOK = call_v3(C.tfClass, "get_position", p->tf, &p->pos);
+        }
+        gPlayerCount++;
     }
-    L(@"-- 命中 %zu / 总 %zu", out, n);
+    return gPlayerCount;
 }
 
-// 内存扫描：找对象头 klass == pcClass 的实例
-static void probe_heap_scan(void) {
-    if (!C.pcClass) { L(@"no PlayerController"); return; }
-    uint64_t target = (uint64_t)C.pcClass;
-    L(@"扫描 klass = %p", C.pcClass);
-    mach_port_t task = mach_task_self();
-    vm_address_t addr = 0;
-    vm_size_t size = 0;
-    natural_t depth = 0;
-    int regions = 0, hits = 0;
-    vm_region_submap_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-    while (vm_region_recurse_64(task, &addr, &size, &depth,
-                                (vm_region_recurse_info_t)&info, &count) == KERN_SUCCESS) {
-        if (info.is_submap) { depth++; continue; }
-        regions++;
-        if ((info.protection & VM_PROT_READ) && size > 0 && size < (512ull << 20)) {
-            // 只扫私有可写区（堆通常在这里）
-            if (info.protection & VM_PROT_WRITE) {
-                uint8_t *p = (uint8_t *)addr;
-                uint8_t *end = p + size;
-                for (uint8_t *q = p; q + 8 <= end; q += 8) {
-                    if (*(uint64_t *)q == target) {
-                        hits++;
-                        if (hits <= 20) L(@"  命中 @ %p", q);
-                        if (hits >= 200) break;
-                    }
-                }
-            }
-        }
-        addr += size;
-        count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        if (regions > 4000) break;
+#pragma mark - ESP 绘制层
+
+@interface ESPView : UIView
+@end
+
+static ESPView *gESP = nil;
+static CADisplayLink *gLink = nil;
+static BOOL gESPOn = NO;
+static int gESPDrawn = 0;
+static float gFOVUser = 0;
+
+@implementation ESPView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.userInteractionEnabled = NO;
+        self.opaque = NO;
     }
-    L(@"扫描完成: region=%d 命中=%d", regions, hits);
+    return self;
+}
+- (void)drawRect:(CGRect)rect {
+    if (!gESPOn) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGRect scr = self.bounds;
+    void *cam = camera_main();
+    if (!cam) return;
+
+    gESPDrawn = 0;
+    for (int i = 0; i < gPlayerCount; i++) {
+        PlayerSnap *p = &gPlayers[i];
+        if (!p->posOK) continue;
+        V3 sp;
+        if (!call_w2s(cam, p->pos, &sp)) continue;
+        if (sp.z <= 0.0f) continue;                     // 背面
+        float sx = sp.x;
+        float sy = (float)scr.size.height - sp.y;        // Unity 原点左下
+        if (sx < -200 || sx > scr.size.width + 200) continue;
+        if (sy < -200 || sy > scr.size.height + 200) continue;
+
+        // 用距离估算框高
+        float dist = 0;
+        V3 camPos = {0,0,0};
+        void *camTf = call_noarg(C.camClass, "get_transform", cam);
+        if (camTf) call_v3(C.tfClass, "get_position", camTf, &camPos);
+        float dx = p->pos.x - camPos.x, dy = p->pos.y - camPos.y, dz = p->pos.z - camPos.z;
+        dist = sqrtf(dx*dx + dy*dy + dz*dz);
+        float h = 1800.0f / (dist + 1.0f);
+        if (h < 12) h = 12;
+        if (h > 300) h = 300;
+        float w = h * 0.45f;
+
+        BOOL enemy = (p->team != 0);
+        UIColor *col = enemy
+            ? [UIColor colorWithRed:1.0 green:0.25 blue:0.25 alpha:0.95]
+            : [UIColor colorWithRed:0.3 green:1.0 blue:0.4 alpha:0.95];
+        CGContextSetStrokeColorWithColor(ctx, col.CGColor);
+        CGContextSetLineWidth(ctx, 1.5);
+        CGContextStrokeRect(ctx, CGRectMake(sx - w/2, sy - h, w, h));
+
+        // 名字
+        NSString *label = [NSString stringWithFormat:@"%s  %.0fm", p->name, dist];
+        [label drawAtPoint:CGPointMake(sx - w/2, sy - h - 14)
+            withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:10],
+                              NSForegroundColorAttributeName: col }];
+        gESPDrawn++;
+    }
+}
+@end
+
+static NSTimer *gESPTimer = nil;
+static int gESPFrames = 0;
+
+static void esp_tick(void) {
+    if (!gESPOn) return;
+    gESPFrames++;
+    // 玩家列表每 10 帧刷新一次（FindObjectsOfType 较重）
+    if (gESPFrames % 10 == 1) snapshot_players();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gESP) [gESP setNeedsDisplay];
+    });
+}
+
+static void esp_start(void) {
+    if (gESPTimer) return;
+    gESPOn = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gESPTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/30.0 repeats:YES block:^(NSTimer *t) {
+            if (!gESPOn) { [t invalidate]; gESPTimer = nil; return; }
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ esp_tick(); });
+        }];
+    });
+}
+
+static void esp_stop(void) {
+    gESPOn = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gESPTimer invalidate];
+        gESPTimer = nil;
+        if (gESP) [gESP setNeedsDisplay];
+    });
 }
 
 #pragma mark - 面板
 
-@interface F1Panel : UIViewController <UIScrollViewDelegate>
+@interface F1Panel : UIViewController
 @end
 
 @implementation F1Panel
@@ -254,13 +413,13 @@ static void probe_heap_scan(void) {
     self.view.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.99];
     CGRect r = self.view.bounds;
 
-    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(14, 44, 360, 24)];
-    t.text = @"StandChillow F1 · v7 全量探测";
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(12, 40, 300, 24)];
+    t.text = @"StandChillow F1 · v8";
     t.textColor = UIColor.whiteColor;
     t.font = [UIFont boldSystemFontOfSize:17];
     [self.view addSubview:t];
 
-    gTV = [[UITextView alloc] initWithFrame:CGRectMake(6, 74, r.size.width - 12, r.size.height - 150)];
+    gTV = [[UITextView alloc] initWithFrame:CGRectMake(6, 70, r.size.width - 12, r.size.height - 180)];
     gTV.backgroundColor = [UIColor colorWithWhite:0.11 alpha:1];
     gTV.textColor = [UIColor colorWithRed:0.5 green:1 blue:0.62 alpha:1];
     gTV.font = [UIFont fontWithName:@"Menlo" size:9];
@@ -268,15 +427,13 @@ static void probe_heap_scan(void) {
     gTV.text = gLog ?: @"";
     [self.view addSubview:gTV];
 
-    // 按钮区：两行，每行 5 个，可横向滚动
-    NSArray<NSString *> *names = @[@"①初始化", @"②类清单", @"③PC字段", @"④子对象字段", @"⑤Find指针",
-                                   @"⑥方法指针", @"⑦Transform", @"⑧Camera", @"⑨堆扫描", @"⑩清空"];
-    CGFloat y0 = r.size.height - 132;
-    CGFloat w = 68, h = 40;
+    NSArray<NSString *> *names = @[@"初始化", @"玩家", @"字段PC", @"字段子", @"ESP",
+                                   @"FOV90", @"FOV130", @"自瞄角", @"导出", @"关闭"];
+    CGFloat w = 64, h = 38, gap = 5;
     for (NSInteger i = 0; i < names.count; i++) {
         NSInteger row = i / 5, col = i % 5;
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(8 + col * (w + 6), y0 + row * (h + 6), w, h);
+        b.frame = CGRectMake(7 + col * (w + gap), r.size.height - 148 + row * (h + gap), w, h);
         [b setTitle:names[i] forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         b.titleLabel.font = [UIFont systemFontOfSize:11];
@@ -287,114 +444,256 @@ static void probe_heap_scan(void) {
         [self.view addSubview:b];
     }
 
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(r.size.width - 62, 40, 52, 30);
-    [close setTitle:@"关闭" forState:UIControlStateNormal];
-    [close setTitleColor:[UIColor colorWithRed:1 green:0.4 blue:0.4 alpha:1] forState:UIControlStateNormal];
-    close.tag = 99;
-    [close addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:close];
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(10, r.size.height - 36, r.size.width - 20, 30)];
+    hint.font = [UIFont systemFontOfSize:9];
+    hint.textColor = [UIColor colorWithWhite:0.55 alpha:1];
+    hint.numberOfLines = 2;
+    hint.text = gDumpPath ? [@"文件: " stringByAppendingString:[gDumpPath lastPathComponent]] : @"未创建文件，先点初始化";
+    hint.tag = 0xF2;
+    [self.view addSubview:hint];
 }
 
 - (void)tap:(UIButton *)b {
     NSInteger tag = b.tag;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         [self run:tag];
-        pump();
+        flush();
+    });
+}
+
+- (void)updateHint {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UILabel *l = (UILabel *)[self.view viewWithTag:0xF2];
+        if (l && gDumpPath) {
+            l.text = [NSString stringWithFormat:@"文件: %@  (%lu KB)",
+                      [gDumpPath lastPathComponent], (unsigned long)(gFileBytes / 1024)];
+        }
     });
 }
 
 - (void)run:(NSInteger)tag {
     switch (tag) {
-        case 0:
+        case 0: {   // 初始化 —— 建文件
             [gLog setString:@""];
-            L(@"=== ①初始化 ===");
-            L(@"ok = %d", ctx_init());
+            openDumpFile();
+            L(@"=== INIT %@ ===", [NSDate date]);
+            L(@"dump_file=%s", [gDumpPath UTF8String]);
+            int ok = ctx_init();
+            L(@"ctx_init=%d", ok);
             L(@"domain=%p client=%p core=%p obj=%p", C.domain, C.clientImage, C.coreImage, C.objClass);
-            L(@"PC=%p MC=%p WC=%p PM=%p HIT=%p AIM=%p",
-              C.pcClass, C.mcClass, C.wcClass, C.pmClass, C.hitClass, C.aimClass);
-            L(@"TF=%p CAM=%p GO=%p", C.tfClass, C.camClass, C.goClass);
-            L(@"invoke=%p cgm=%p cgf=%p fsv=%p", C.invoke, C.cgm, C.cgf, C.fsv);
+            L(@"pc=%p mc=%p wc=%p pm=%p hit=%p aim=%p", C.pcClass, C.mcClass, C.wcClass, C.pmClass, C.hitClass, C.aimClass);
+            L(@"tf=%p cam=%p", C.tfClass, C.camClass);
+            L(@"invoke=%p cgmfn=%p alen=%p cgf=%p", C.invoke, C.cgmfn, C.alen, C.cgf);
+            // 相机
+            void *cam = camera_main();
+            L(@"camera_main=%p", cam);
+            if (cam) {
+                float fov = 0;
+                if (call_float(C.camClass, "get_fieldOfView", cam, &fov))
+                    L(@"camera.fov=%.2f", fov);
+                else
+                    L(@"camera.fov 读取失败");
+                void *tf = call_noarg(C.camClass, "get_transform", cam);
+                V3 cp = {0,0,0};
+                if (tf && call_v3(C.tfClass, "get_position", tf, &cp))
+                    L(@"camera.pos=%.3f,%.3f,%.3f", cp.x, cp.y, cp.z);
+            }
+            [self updateHint];
             break;
-        case 1:
-            L(@"\n=== ②类清单 ===");
-            probe_classes(120);
-            break;
-        case 2:
-            L(@"\n=== ③PlayerController 字段 ===");
-            dump_fields("PlayerController", C.pcClass, 60);
-            break;
-        case 3:
-            L(@"\n=== ④子对象字段 ===");
-            dump_fields("PlayerHitController", C.hitClass, 40);
-            dump_fields("AimController", C.aimClass, 40);
-            dump_fields("WeaponController", C.wcClass, 40);
-            dump_fields("MovementController", C.mcClass, 60);
-            dump_fields("PlayerManager", C.pmClass, 20);
-            break;
-        case 4: {
-            L(@"\n=== ⑤Object.Find* 指针 ===");
-            if (!C.objClass) { L(@"no class"); break; }
-            void *it = NULL; void *m; int c = 0;
-            while ((m = C.cgm(C.objClass, &it)) != NULL && c < 500) {
-                c++;
-                const char *n = C.mgn(m);
-                if (!n || !strstr(n, "Find")) continue;
-                L(@"  %-32s p%-2u ptr=%p", n, C.mpc ? C.mpc(m) : 0, *(void **)m);
-                pump();
+        }
+        case 1: {   // 玩家列表
+            L(@"\n=== PLAYERS ===");
+            int n = snapshot_players();
+            L(@"count=%d", n);
+            for (int i = 0; i < gPlayerCount; i++) {
+                PlayerSnap *p = &gPlayers[i];
+                L(@"[%d] pc=%p mc=%p tf=%p team=%u name=%s posOK=%d pos=%.2f,%.2f,%.2f",
+                  i, p->pc, p->mc, p->tf, p->team, p->name, p->posOK,
+                  p->pos.x, p->pos.y, p->pos.z);
             }
             break;
         }
-        case 5:
-            L(@"\n=== ⑥方法指针 ===");
-            dump_method_ptrs("PlayerController", C.pcClass, 140);
+        case 2: {   // PlayerController 字段值
+            L(@"\n=== FIELDS PlayerController ===");
+            if (!C.pcClass) { L(@"no class"); break; }
+            int np = snapshot_players();
+            void *sample = np > 0 ? gPlayers[0].pc : NULL;
+            L(@"sample=%p players=%d", sample, np);
+            void *it = NULL, *f;
+            while ((f = C.cgf(C.pcClass, &it)) != NULL) {
+                const char *fn = C.fgn(f);
+                size_t off = C.fgo(f);
+                const char *tn = "?";
+                void *ty = C.fgt ? C.fgt(f) : NULL;
+                if (ty && C.tgn) tn = C.tgn(ty);
+                if (sample) {
+                    char *base = (char *)sample + off;
+                    uint32_t raw = *(uint32_t *)base;
+                    L(@"  +0x%-4zx %-34s %-14s raw=0x%08X", off, tn, fn ? fn : "?", raw);
+                } else {
+                    L(@"  +0x%-4zx %-34s %s", off, tn, fn ? fn : "?");
+                }
+            }
             break;
-        case 6:
-            L(@"\n=== ⑦Transform ===");
-            dump_method_ptrs("UnityEngine.Transform", C.tfClass, 60);
+        }
+        case 3: {   // 子对象字段值
+            if (!C.pcClass) { L(@"no class"); break; }
+            int np = snapshot_players();
+            void *sample = np > 0 ? gPlayers[0].pc : NULL;
+            L(@"\n=== FIELDS MovementController (sample=%p) ===", sample);
+            void *mc = sample ? *(void **)((char *)sample + 0xe8) : NULL;
+            L(@"mc=%p", mc);
+            if (mc && C.mcClass) {
+                void *it = NULL, *f;
+                while ((f = C.cgf(C.mcClass, &it)) != NULL) {
+                    size_t off = C.fgo(f);
+                    const char *fn = C.fgn(f);
+                    char *base = (char *)mc + off;
+                    uint32_t raw = *(uint32_t *)base;
+                    float fv = *(float *)base;
+                    L(@"  mc+0x%-4zx %-12s raw=0x%08X f=%.4f", off, fn ? fn : "?", raw, fv);
+                }
+            }
+            L(@"\n=== FIELDS WeaponController ===");
+            void *wc = sample ? *(void **)((char *)sample + 0xd8) : NULL;
+            L(@"wc=%p", wc);
+            if (wc && C.wcClass) {
+                void *it = NULL, *f;
+                while ((f = C.cgf(C.wcClass, &it)) != NULL) {
+                    size_t off = C.fgo(f);
+                    const char *fn = C.fgn(f);
+                    char *base = (char *)wc + off;
+                    uint32_t raw = *(uint32_t *)base;
+                    float fv = *(float *)base;
+                    L(@"  wc+0x%-4zx %-12s raw=0x%08X f=%.4f", off, fn ? fn : "?", raw, fv);
+                }
+            }
+            L(@"\n=== FIELDS AimController ===");
+            void *aim = sample ? *(void **)((char *)sample + 0xd0) : NULL;
+            L(@"aim=%p", aim);
+            if (aim && C.aimClass) {
+                void *it = NULL, *f;
+                while ((f = C.cgf(C.aimClass, &it)) != NULL) {
+                    size_t off = C.fgo(f);
+                    const char *fn = C.fgn(f);
+                    char *base = (char *)aim + off;
+                    uint32_t raw = *(uint32_t *)base;
+                    float fv = *(float *)base;
+                    L(@"  aim+0x%-4zx %-12s raw=0x%08X f=%.4f", off, fn ? fn : "?", raw, fv);
+                }
+            }
             break;
-        case 7:
-            L(@"\n=== ⑧Camera ===");
-            dump_method_ptrs("UnityEngine.Camera", C.camClass, 80);
+        }
+        case 4: {   // ESP 开关
+            if (gESPOn) {
+                esp_stop();
+                L(@"\n=== ESP OFF ===");
+            } else {
+                esp_start();
+                L(@"\n=== ESP ON ===");
+            }
             break;
-        case 8:
-            L(@"\n=== ⑨堆扫描 ===");
-            probe_heap_scan();
+        }
+        case 5: {   // FOV 90
+            void *cam = camera_main();
+            L(@"\n=== FOV -> 90 (cam=%p) ===", cam);
+            if (cam) {
+                void *m = C.cgmfn(C.camClass, "set_fieldOfView", 1);
+                if (m && *(void **)m) {
+                    float v = 90.0f;
+                    __block void *exc = NULL;
+                    onMain(^{
+                        void *args[1] = { &v };
+                        C.invoke(m, cam, args, &exc);
+                    });
+                    L(@"set 90 exc=%p", exc);
+                } else L(@"no setter");
+            }
             break;
-        case 99: {
-            __weak UIViewController *weakSelf = self;
+        }
+        case 6: {   // FOV 130
+            void *cam = camera_main();
+            L(@"\n=== FOV -> 130 ===");
+            if (cam) {
+                void *m = C.cgmfn(C.camClass, "set_fieldOfView", 1);
+                if (m && *(void **)m) {
+                    float v = 130.0f;
+                    __block void *exc = NULL;
+                    onMain(^{
+                        void *args[1] = { &v };
+                        C.invoke(m, cam, args, &exc);
+                    });
+                    L(@"set 130 exc=%p", exc);
+                }
+            }
+            break;
+        }
+        case 7: {   // 读自瞄角度
+            L(@"\n=== AIM ANGLES ===");
+            int np = snapshot_players();
+            for (int i = 0; i < np && i < 4; i++) {
+                void *aim = gPlayers[i].pc ? *(void **)((char *)gPlayers[i].pc + 0xd0) : NULL;
+                if (!aim) { L(@"[%d] no aim", i); continue; }
+                V3 hd = {0,0,0};
+                if (call_v3(C.aimClass, "get__headDirectiveAngles", aim, &hd)) {
+                    L(@"[%d] headDir=%.2f,%.2f,%.2f", i, hd.x, hd.y, hd.z);
+                } else {
+                    // 直接读偏移
+                    V3 *p = (V3 *)((char *)aim + 0xb8);
+                    L(@"[%d] raw@0xb8=%.2f,%.2f,%.2f", i, p->x, p->y, p->z);
+                }
+            }
+            break;
+        }
+        case 8: {   // 导出
+            if (!gDumpPath) {
+                L(@"\n没有文件（先点初始化）");
+                break;
+            }
+            L(@"\n=== EXPORT %s ===", [gDumpPath UTF8String]);
+            __weak F1Panel *weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSURL *url = [NSURL fileURLWithPath:gDumpPath];
+                UIActivityViewController *vc = [[UIActivityViewController alloc]
+                    initWithActivityItems:@[url] applicationActivities:nil];
+                if (vc.popoverPresentationController) {
+                    vc.popoverPresentationController.sourceView = weakSelf.view;
+                    vc.popoverPresentationController.sourceRect =
+                        CGRectMake(weakSelf.view.bounds.size.width/2, 80, 1, 1);
+                }
+                [weakSelf presentViewController:vc animated:YES completion:nil];
+            });
+            break;
+        }
+        default: {
+            __weak F1Panel *weakSelf = self;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf dismissViewControllerAnimated:YES completion:nil];
             });
             return;
         }
-        default:
-            [gLog setString:@""];
-            break;
     }
+    flush();
 }
 @end
 
-#pragma mark - 窗口（穿透 + 横屏）
+#pragma mark - 窗口
 
 @interface F1HostVC : UIViewController
 @end
 @implementation F1HostVC
 - (BOOL)shouldAutorotate { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
-- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
-    return UIInterfaceOrientationLandscapeRight;
-}
 - (BOOL)prefersStatusBarHidden { return YES; }
 @end
 
 @interface F1Window : UIWindow
 @end
 @implementation F1Window
-// 只有点中按钮才算命中；空白处返回 nil，事件继续传给游戏的 window
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *v = [super hitTest:point withEvent:event];
-    if (v == self || v == self.rootViewController.view) return nil;
+    if (v == self || v == self.rootViewController.view) return nil;   // 穿透
+    if (v == gESP) return nil;
     return v;
 }
 @end
@@ -413,8 +712,7 @@ static UIButton *gFab = nil;
     return o;
 }
 - (void)open {
-    if (!gWin.rootViewController) return;
-    if (gWin.rootViewController.presentedViewController) return;
+    if (!gWin.rootViewController || gWin.rootViewController.presentedViewController) return;
     F1Panel *p = [F1Panel new];
     p.modalPresentationStyle = UIModalPresentationFullScreen;
     [gWin.rootViewController presentViewController:p animated:YES completion:nil];
@@ -436,11 +734,15 @@ static void show_fab(void) {
         gWin.windowLevel = UIWindowLevelAlert + 1;
         gWin.backgroundColor = UIColor.clearColor;
         gWin.rootViewController = [F1HostVC new];
-        gWin.hidden = NO;
+    }
+    if (!gESP) {
+        gESP = [[ESPView alloc] initWithFrame:gWin.bounds];
+        gESP.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [gWin.rootViewController.view addSubview:gESP];
     }
     if (!gFab) {
         gFab = [UIButton buttonWithType:UIButtonTypeSystem];
-        gFab.frame = CGRectMake(8, 8, 40, 40);   // 左上角，横屏下也不挡准星
+        gFab.frame = CGRectMake(8, 8, 40, 40);
         [gFab setTitle:@"F1" forState:UIControlStateNormal];
         [gFab setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         gFab.titleLabel.font = [UIFont boldSystemFontOfSize:13];
@@ -454,10 +756,14 @@ static void show_fab(void) {
 
 __attribute__((constructor))
 static void f1_init(void) {
-    L(@"v7 loaded pid=%d", getpid());
+    L(@"v8 loaded pid=%d", getpid());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        gUnity = unity_base();
+        uint32_t n = _dyld_image_count();
+        for (uint32_t i = 0; i < n; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm && strstr(nm, "UnityFramework")) { gUnity = (uintptr_t)_dyld_get_image_header(i); break; }
+        }
         L(@"UnityFramework = %p", (void *)gUnity);
         show_fab();
     });
