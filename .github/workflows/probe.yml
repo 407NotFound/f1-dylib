@@ -1,0 +1,18 @@
+name: probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "ubuntu alive"
+          uname -a
+  macos:
+    runs-on: macos-14
+    steps:
+      - run: |
+          echo "macos alive"
+          xcodebuild -version
