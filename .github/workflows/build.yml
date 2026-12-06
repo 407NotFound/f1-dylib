@@ -1,0 +1,31 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build dylib
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: StandChillowF1-dylib
+          path: StandChillowF1.dylib
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          echo "### 编译产物" >> $GITHUB_STEP_SUMMARY
+          ls -la StandChillowF1.dylib >> $GITHUB_STEP_SUMMARY
+          file StandChillowF1.dylib >> $GITHUB_STEP_SUMMARY
