@@ -7,6 +7,8 @@
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach/mach.h>
+#import <mach/vm_region.h>
 
 #pragma mark - il2cpp 签名
 
@@ -195,44 +197,51 @@ static int ctx_init(void) {
 #pragma mark - Unity 取值
 
 static void *call_noarg(void *klass, const char *name, void *obj) {
-    if (!klass || !C.cgmfn || !C.invoke) return NULL;
-    void *m = find_method(klass, name, 0);
-    if (!m || !*(void **)m) return NULL;
-    __block void *r = NULL; __block void *exc = NULL;
-    onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
-    if (exc) return NULL;
+    void *p = method_ptr(klass, name, 0);
+    if (!p) return NULL;
+    __block void *r = NULL;
+    onMain(^{
+        typedef void *(*F)(void *);
+        r = ((F)p)(obj);
+    });
     return r;
 }
 
 // 调 get_position 之类返回 Vector3 的方法
 static int call_v3(void *klass, const char *name, void *obj, V3 *out) {
-    if (!klass || !C.cgmfn || !C.invoke) return 0;
-    void *m = find_method(klass, name, 0);
-    if (!m || !*(void **)m) return 0;
-    __block void *r = NULL; __block void *exc = NULL;
-    onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
-    if (!r || exc) return 0;
-    memcpy(out, r, sizeof(V3));
+    void *p = method_ptr(klass, name, 0);
+    if (!p) return 0;
+    __block V3 v = {0,0,0};
+    onMain(^{
+        typedef V3 (*F)(void *);
+        v = ((F)p)(obj);
+    });
+    *out = v;
     return 1;
 }
 
 // 调带一个 Vector3 参数的方法（WorldToScreenPoint）
 static int call_w2s(void *cam, V3 world, V3 *out) {
-    if (!C.camClass || !C.cgmfn || !C.invoke || !cam) return 0;
-    void *m = find_method(C.camClass, "WorldToScreenPoint", 1);
-    if (!m || !*(void **)m) return 0;
-    __block void *r = NULL; __block void *exc = NULL;
-    V3 arg = world;
+    void *p = method_ptr(C.camClass, "WorldToScreenPoint", 1);
+    if (!p || !cam) return 0;
+    __block V3 v = {0,0,0};
     onMain(^{
-        void *args[1] = { &arg };
-        r = C.invoke(m, cam, args, &exc);
+        typedef V3 (*F)(void *, V3);
+        v = ((F)p)(cam, world);
     });
-    if (!r || exc) return 0;
-    memcpy(out, r, sizeof(V3));
+    *out = v;
     return 1;
 }
 
 typedef void *(*fn_class_get_parent)(void *);
+
+// 取方法的原生函数地址（MethodInfo 第一个字段就是 methodPointer）
+static void *method_ptr(void *klass, const char *name, int argc) {
+    void *m = find_method(klass, name, argc);
+    if (!m) return NULL;
+    void *p = *(void **)m;
+    return p;
+}
 
 // 沿继承链找方法（get_transform 在 Component 上）
 static void *find_method(void *klass, const char *name, int argc) {
@@ -249,13 +258,14 @@ static void *find_method(void *klass, const char *name, int argc) {
 
 // 调返回 float 的方法（get_fieldOfView）
 static int call_float(void *klass, const char *name, void *obj, float *out) {
-    if (!klass || !C.cgmfn || !C.invoke) return 0;
-    void *m = find_method(klass, name, 0);
-    if (!m || !*(void **)m) return 0;
-    __block void *r = NULL; __block void *exc = NULL;
-    onMain(^{ r = C.invoke(m, obj, NULL, &exc); });
-    if (!r || exc) return 0;
-    *out = *(float *)r;
+    void *p = method_ptr(klass, name, 0);
+    if (!p) return 0;
+    __block float v = 0;
+    onMain(^{
+        typedef float (*F)(void *);
+        v = ((F)p)(obj);
+    });
+    *out = v;
     return 1;
 }
 
@@ -290,50 +300,68 @@ static int gPlayerCount = 0;
 
 static int snapshot_players(void) {
     gPlayerCount = 0;
-    if (!C.pcClass || !C.cgmfn || !C.invoke) return 0;
+    if (!C.pcClass) return 0;
 
-    void *m = find_method(C.objClass, "FindObjectsOfType", 1);
-    if (!m || !*(void **)m) {
-        m = find_method(C.objClass, "FindObjectsByType", 1);
-        if (!m || !*(void **)m) return -1;
-    }
+    uint64_t target = (uint64_t)C.pcClass;
+    mach_port_t task = mach_task_self();
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    int regions = 0;
+    int rawHits = 0;
 
-    __block void *arr = NULL; __block void *exc = NULL;
-    onMain(^{
-        void *t = C.cgt ? C.tgo(C.cgt(C.pcClass)) : NULL;
-        if (!t) return;
-        void *a0 = t;
-        void *args[1] = { &a0 };
-        arr = C.invoke(m, NULL, args, &exc);
-    });
-    if (!arr || exc) return -2;
+    while (vm_region_recurse_64(task, &addr, &size, &depth,
+                                (vm_region_recurse_info_t)&info, &count) == KERN_SUCCESS) {
+        if (info.is_submap) { depth++; continue; }
+        regions++;
+        BOOL rw = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
+        if (rw && size > 0 && size < (256ull << 20)) {
+            uint8_t *base = (uint8_t *)addr;
+            uint8_t *endp = base + size;
+            for (uint8_t *q = base; q + 0x200 <= endp; q += 8) {
+                if (*(uint64_t *)q != target) continue;
+                rawHits++;
+                if (gPlayerCount >= MAX_PLAYERS) break;
+                char *pc = (char *)q;
+                // 验证：名字或队伍必须合理
+                uint8_t team = *(uint8_t *)(pc + 0x79);
+                void *nameObj = *(void **)(pc + 0x160);
+                NSString *nm = il2str(nameObj);
+                void *mc = *(void **)(pc + 0xe8);
+                BOOL teamOK = (team <= 3);
+                BOOL nameOK = (nm != nil) || (nameObj == NULL);
+                if (!teamOK) continue;
+                if (!nameOK) continue;
+                // 已经是同一对象？
+                BOOL dup = NO;
+                for (int k = 0; k < gPlayerCount; k++)
+                    if (gPlayers[k].pc == (void *)pc) { dup = YES; break; }
+                if (dup) continue;
 
-    size_t n = C.alen ? C.alen(arr) : 0;
-    if (n > MAX_PLAYERS) n = MAX_PLAYERS;
-    void **vec = (void **)((char *)arr + 32);
-
-    for (size_t i = 0; i < n; i++) {
-        char *pc = (char *)vec[i];
-        if (!pc) continue;
-        PlayerSnap *p = &gPlayers[gPlayerCount];
-        memset(p, 0, sizeof(*p));
-        p->pc = pc;
-        p->team = *(uint8_t *)(pc + 0x79);
-        void *nameObj = *(void **)(pc + 0x160);
-        NSString *ns = il2str(nameObj);
-        if (ns) {
-            const char *utf = [ns UTF8String];
-            if (utf) { strncpy(p->name, utf, sizeof(p->name) - 1); }
+                PlayerSnap *pp = &gPlayers[gPlayerCount];
+                memset(pp, 0, sizeof(*pp));
+                pp->pc = pc;
+                pp->team = team;
+                pp->mc = mc;
+                if (nm) {
+                    const char *u = [nm UTF8String];
+                    if (u) strncpy(pp->name, u, sizeof(pp->name) - 1);
+                }
+                if (mc) {
+                    void *tf = *(void **)((char *)mc + 0x70);
+                    pp->tf = tf;
+                    if (tf) pp->posOK = call_v3(C.tfClass, "get_position", tf, &pp->pos);
+                }
+                gPlayerCount++;
+            }
         }
-        // MovementController 在 +0xe8
-        p->mc = *(void **)(pc + 0xe8);
-        if (p->mc) {
-            // characterTransform 在 +0x70
-            p->tf = *(void **)(p->mc + 0x70);
-            if (p->tf) p->posOK = call_v3(C.tfClass, "get_position", p->tf, &p->pos);
-        }
-        gPlayerCount++;
+        addr += size;
+        count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (regions > 6000) break;
     }
+    L(@"[scan] regions=%d rawHits=%d accepted=%d", regions, rawHits, gPlayerCount);
     return gPlayerCount;
 }
 
@@ -639,15 +667,15 @@ static void esp_stop(void) {
             void *cam = camera_main();
             L(@"\n=== FOV -> 90 (cam=%p) ===", cam);
             if (cam) {
-                void *m = C.cgmfn(C.camClass, "set_fieldOfView", 1);
-                if (m && *(void **)m) {
-                    float v = 90.0f;
-                    __block void *exc = NULL;
+                void *p = method_ptr(C.camClass, "set_fieldOfView", 1);
+                if (p) {
                     onMain(^{
-                        void *args[1] = { &v };
-                        C.invoke(m, cam, args, &exc);
+                        typedef void (*F)(void *, float);
+                        ((F)p)(cam, 90.0f);
                     });
-                    L(@"set 90 exc=%p", exc);
+                    float chk = 0;
+                    call_float(C.camClass, "get_fieldOfView", cam, &chk);
+                    L(@"set 90 -> readback %.2f", chk);
                 } else L(@"no setter");
             }
             break;
@@ -656,15 +684,15 @@ static void esp_stop(void) {
             void *cam = camera_main();
             L(@"\n=== FOV -> 130 ===");
             if (cam) {
-                void *m = C.cgmfn(C.camClass, "set_fieldOfView", 1);
-                if (m && *(void **)m) {
-                    float v = 130.0f;
-                    __block void *exc = NULL;
+                void *p = method_ptr(C.camClass, "set_fieldOfView", 1);
+                if (p) {
                     onMain(^{
-                        void *args[1] = { &v };
-                        C.invoke(m, cam, args, &exc);
+                        typedef void (*F)(void *, float);
+                        ((F)p)(cam, 130.0f);
                     });
-                    L(@"set 130 exc=%p", exc);
+                    float chk = 0;
+                    call_float(C.camClass, "get_fieldOfView", cam, &chk);
+                    L(@"set 130 -> readback %.2f", chk);
                 }
             }
             break;
