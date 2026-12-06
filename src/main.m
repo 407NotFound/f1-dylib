@@ -60,6 +60,7 @@ static struct {
 
 static void ensure_attach(void);
 static void *find_method(void *klass, const char *name, int argc);
+static void *method_ptr(void *klass, const char *name, int argc);
 
 static void onMain(void (^block)(void)) {
     if ([NSThread isMainThread]) {
